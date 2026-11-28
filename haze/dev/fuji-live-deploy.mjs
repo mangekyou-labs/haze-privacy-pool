@@ -323,6 +323,7 @@ export function writeLiveOverlay(input) {
     production_ceremony_approved: false,
     applicationId: input.applicationId ?? LIVE_APP_ID,
     poolVersion: input.poolVersion ?? LIVE_POOL_VERSION,
+    ...(input.poolDeployBlock === undefined ? {} : { poolDeployBlock: input.poolDeployBlock }),
     addresses,
     transactions: input.transactions ?? {},
   };
@@ -413,6 +414,26 @@ function parseLoggedAddresses(stdout) {
   return addresses;
 }
 
+/**
+ * Reads the block that created `poolAddress` from a forge broadcast log
+ * (`contracts/broadcast/<script>/43113/run-latest.json`). A full scan starts there.
+ */
+export function readPoolDeployBlock(poolAddress, broadcastLogPath) {
+  requireAddress(poolAddress, "HazePool");
+  const log = JSON.parse(readFileSync(broadcastLogPath, "utf8"));
+  const receipt = (log.receipts ?? []).find(
+    (item) => item.contractAddress?.toLowerCase() === poolAddress.toLowerCase(),
+  );
+  if (!receipt || receipt.status !== "0x1") {
+    throw new Error(`no successful creation receipt for ${poolAddress} in ${broadcastLogPath}`);
+  }
+  return Number(BigInt(receipt.blockNumber));
+}
+
+function broadcastLogPath(script) {
+  return join(HAZE_ROOT, "contracts/broadcast", script, "43113/run-latest.json");
+}
+
 export function simulateLiveFujiDeploy() {
   const privateKey = loadPrivateKey();
   const { stdout } = runForge(
@@ -444,6 +465,7 @@ export function broadcastLiveFujiDeploy() {
   );
   const addresses = parseLoggedAddresses(stdout);
   const overlay = writeLiveOverlay({
+    poolDeployBlock: readPoolDeployBlock(addresses.HazePool, broadcastLogPath("DeployFujiLive.s.sol")),
     addresses: {
       HazeAccess: addresses.HazeAccess,
       ApplicationRegistry: addresses.ApplicationRegistry,
@@ -478,6 +500,7 @@ export function broadcastLiveFujiPairingDeploy() {
   const previous = existsSync(LIVE_OVERLAY_PATH) ? JSON.parse(readFileSync(LIVE_OVERLAY_PATH, "utf8")) : {};
   const overlay = writeLiveOverlay({
     prove: "operator-owned-groth16",
+    poolDeployBlock: readPoolDeployBlock(addresses.HazePool, broadcastLogPath("DeployFujiPairingLive.s.sol")),
     addresses: {
       HazeAccess: addresses.HazeAccess,
       ApplicationRegistry: addresses.ApplicationRegistry,
@@ -523,6 +546,10 @@ export function broadcastLiveFujiPoseidonDeploy() {
     noteTree: "poseidon2",
     membershipRoot: LIVE_POSEIDON_MEMBERSHIP_ROOT,
     hazeBlocklistRoot: LIVE_POSEIDON_BLOCKLIST_ROOT,
+    poolDeployBlock: readPoolDeployBlock(
+      addresses.HazePool ?? addresses.HazePoolPoseidon,
+      broadcastLogPath("DeployFujiPoseidonLive.s.sol"),
+    ),
     addresses: {
       HazeAccess: addresses.HazeAccess,
       ApplicationRegistry: addresses.ApplicationRegistry,
