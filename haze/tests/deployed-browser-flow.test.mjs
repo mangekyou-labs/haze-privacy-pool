@@ -23,6 +23,7 @@ import {
   buildLiveWithdrawWitness,
 } from "../dev/operator-circuit-witness.mjs";
 import { noteCommitment } from "../sdk/typescript/src/note.ts";
+import { decodeEnvelope, deriveEnvelopePublicKey, openRecipientNote } from "../sdk/typescript/src/envelope.ts";
 
 const HAZE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -149,4 +150,54 @@ test("executeFujiBrowserTransaction preflights, submits and reconciles receipt",
   assert.equal(result.confirmed, true);
   assert.equal(result.transactionHash, "0xhash");
   assert.deepEqual(calls, ["send:0xusdc", "receipt", "preflight", "send:0xpool", "receipt"]);
+});
+
+test("browser transfer seals recipient and change envelopes under distinct ephemeral keys", () => {
+  const pool = "0x3333333333333333333333333333333333333333";
+  const user = "0xeD37fd0d6f0f69236e7472b36796e133d20ecc32";
+  const applicationId = `0x${(0xa11n).toString(16).padStart(64, "0")}`;
+  const poolVersion = `0x${(0xb001n).toString(16).padStart(64, "0")}`;
+  const facts = { chainId: 43113, pool, poolVersion, applicationId, auditPublicKey: new Uint8Array(32).fill(9), auditKeyVersion: 1n };
+  const deposit = buildSealedBrowserWitness({
+    ...facts,
+    buildWitness: buildLiveDepositWitness,
+    witnessInput: { pool, user, applicationId, poolVersion, publicAmount: 1_000_000 },
+    caseTag: new TextEncoder().encode("DEPOSIT"),
+  });
+  const recipientIkm = new Uint8Array(32).fill(7);
+  const sealed = buildSealedBrowserTransferWitness({
+    ...facts,
+    buildWitness: buildLiveTransferWitness,
+    witnessInput: { user },
+    note: deposit.witness.note,
+    sendAmount: 400_000,
+    recipientAddress: {
+      chainId: 43113,
+      applicationId,
+      poolVersion,
+      notePublicKey: `0x${"05".repeat(32)}`,
+      x25519PublicKey: deriveEnvelopePublicKey(recipientIkm),
+    },
+    caseTag: new TextEncoder().encode("SEND"),
+  });
+  const first = decodeEnvelope(sealed.recipientEnvelope0.bytes);
+  const second = decodeEnvelope(sealed.recipientEnvelope1.bytes);
+  assert.notEqual(first.encapsulatedKey, second.encapsulatedKey);
+  const recipientFacts = { chainId: 43113, pool, poolVersion, applicationId };
+  const received = openRecipientNote({
+    ...recipientFacts,
+    outputIndex: 0,
+    commitment: sealed.witness.circom.outputCommitment0,
+    ikm: recipientIkm,
+    envelope: first,
+  });
+  assert.equal(received?.value, 400_000n);
+  const change = openRecipientNote({
+    ...recipientFacts,
+    outputIndex: 1,
+    commitment: sealed.witness.circom.outputCommitment1,
+    ikm: sealed.secrets.noteSecret,
+    envelope: second,
+  });
+  assert.equal(change?.value, 600_000n);
 });

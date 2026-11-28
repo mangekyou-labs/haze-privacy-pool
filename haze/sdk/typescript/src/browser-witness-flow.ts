@@ -153,7 +153,7 @@ export function buildSealedBrowserTransferWitness(input: {
         outputIndex: 1,
         commitment: hex32(outCommitment1),
         recipientPublicKey: changeX25519,
-        ephemeralSeed: secrets.recipientHpkeSeed,
+        ephemeralSeed: secrets.changeHpkeSeed,
         note: {
           value: BigInt(noteValue - sendAmount),
           blinding: changeBlinding,

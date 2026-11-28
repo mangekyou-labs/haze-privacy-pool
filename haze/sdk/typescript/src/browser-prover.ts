@@ -73,7 +73,12 @@ export type BrowserSecrets = {
   blinding: Uint8Array;
   actionReference: Uint8Array;
   auditSalt: Uint8Array;
+  /** Spending secret and blinding for a transfer's recipient output. */
+  recipientNoteSecret: Uint8Array;
+  recipientBlinding: Uint8Array;
+  /** One HPKE ephemeral seed per envelope, so no two envelopes share an encapsulated key. */
   recipientHpkeSeed: Uint8Array;
+  changeHpkeSeed: Uint8Array;
   auditHpkeSeed: Uint8Array;
 };
 
@@ -90,7 +95,10 @@ export function generateBrowserSecrets(
     blinding: random32(),
     actionReference: random32(),
     auditSalt: random32(),
+    recipientNoteSecret: random32(),
+    recipientBlinding: random32(),
     recipientHpkeSeed: random32(),
+    changeHpkeSeed: random32(),
     auditHpkeSeed: random32(),
   };
 }
