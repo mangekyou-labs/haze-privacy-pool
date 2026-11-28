@@ -57,8 +57,8 @@ export {
   sealRecipientNote,
 } from "./envelope.ts";
 export type { Envelope, EnvelopePurpose, RecipientPlaintext, SealedEnvelope } from "./envelope.ts";
-export { createWalletScanner, keyValueScanStateStore, rpcLogSource, scanLogs } from "./wallet-scanner.ts";
-export type { DiscoveredNote, PoolLogSource, RejectedNote, ScanState, ScanStateStore, TreeLeaf, WalletScan } from "./wallet-scanner.ts";
+export { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource } from "./note-store.ts";
+export type { NoteStore, OwnedNote, PoolLogSource, RejectedNote, ScanState, TreeLeaf } from "./note-store.ts";
 export {
   DEVELOPMENT_AUDIT_IKM,
   DEVELOPMENT_AUDIT_KEY_VERSION,
