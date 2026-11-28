@@ -60,6 +60,17 @@ function dataWords(data: string): string[] {
   return hex.match(/.{64}/g)?.map((word) => `0x${word.toLowerCase()}`) ?? [];
 }
 
+/** ABI `bytes` argument whose offset sits at `wordIndex`; undefined when out of bounds. */
+function dynamicBytes(data: string, wordIndex: number): string | undefined {
+  const hex = data.replace(/^0x/, "");
+  if (hex.length < (wordIndex + 1) * 64) return undefined;
+  const start = Number(BigInt(`0x${hex.slice(wordIndex * 64, (wordIndex + 1) * 64)}`)) * 2;
+  if (!Number.isSafeInteger(start) || hex.length < start + 64) return undefined;
+  const length = Number(BigInt(`0x${hex.slice(start, start + 64)}`)) * 2;
+  if (!Number.isSafeInteger(length) || hex.length < start + 64 + length) return undefined;
+  return `0x${hex.slice(start + 64, start + 64 + length).toLowerCase()}`;
+}
+
 export function decodePrivateTransaction(log: FujiLog) {
   if (log.topics.length < 4 || log.topics[0].toLowerCase() !== PRIVATE_TRANSACTION_TOPIC) return undefined;
   const words = dataWords(log.data);
@@ -80,6 +91,8 @@ export function decodePrivateTransaction(log: FujiLog) {
     publicRecipient: `0x${words[8].slice(-40)}`,
     auditDataCommitment: words[11],
     auditCiphertextHash: words[12],
+    recipientCiphertext0: dynamicBytes(log.data, 13),
+    recipientCiphertext1: dynamicBytes(log.data, 14),
   };
 }
 

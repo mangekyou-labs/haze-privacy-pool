@@ -10,13 +10,13 @@ import {
   requireAddressBinding,
 } from "../sdk/typescript/src/address.ts";
 import { PROTOCOL_ERROR_CODES, SdkError } from "../sdk/typescript/src/errors.ts";
-import { encodeEnvelope, envelopeHash, parseEnvelope } from "../sdk/typescript/src/envelope.ts";
 import {
+  decodeEnvelope,
+  encodeEnvelope,
+  envelopeHash,
   openRecipientNote,
-  parseRecipientPlaintext,
-  recipientAad,
   sealRecipientNote,
-} from "../sdk/typescript/src/hpke.ts";
+} from "../sdk/typescript/src/envelope.ts";
 import { encryptionKeyHash, noteCommitment, notePublicKey } from "../sdk/typescript/src/note.ts";
 import { deriveShieldedAccount } from "../sdk/typescript/src/prover.ts";
 import {
@@ -159,18 +159,39 @@ test("Haze address codec rejects padding, low-order keys, and binding drift", ()
   );
 });
 
+/** The recipient vector's facts, read back out of its AAD. */
+function vectorRecipientFacts(sealed) {
+  const aad = Buffer.from(parseHex(sealed.aad));
+  assert.equal(aad.length, 126);
+  assert.equal(aad[125], 1);
+  return {
+    chainId: aad.readBigUInt64BE(0),
+    pool: hex(aad.subarray(8, 28)),
+    poolVersion: hex(aad.subarray(28, 60)),
+    applicationId: hex(aad.subarray(60, 92)),
+    outputIndex: aad[92],
+    commitment: hex(aad.subarray(93, 125)),
+  };
+}
+
+function vectorRecipientEnvelope(sealed) {
+  return {
+    purpose: "recipient",
+    keyVersion: 0n,
+    encapsulatedKey: sealed.encapsulated_key,
+    ciphertext: sealed.ciphertext,
+  };
+}
+
 test("TypeScript opens the committed recipient HPKE envelope and hashes the dummy frame", () => {
   const file = loadJson(PROTOCOL);
   const sealed = named(file, "recipient_hpke_seal_open");
-  const opened = openRecipientNote({
-    recipientIkm: sealed.recipient_ikm,
-    encapsulatedKey: sealed.encapsulated_key,
-    ciphertext: sealed.ciphertext,
-    info: sealed.info,
-    aad: sealed.aad,
+  const parsed = openRecipientNote({
+    ...vectorRecipientFacts(sealed),
+    ikm: sealed.recipient_ikm,
+    envelope: vectorRecipientEnvelope(sealed),
   });
-  assert.equal(hex(opened), sealed.plaintext);
-  const parsed = parseRecipientPlaintext(opened);
+  assert.ok(parsed);
   assert.equal(parsed.value, 1_000_000n);
   assert.equal(parsed.notePublicKey, named(file, "note_public_key").field);
   assert.equal(parsed.encryptionKeyHash, named(file, "encryption_key_hash").field);
@@ -184,7 +205,7 @@ test("TypeScript opens the committed recipient HPKE envelope and hashes the dumm
   };
   assert.equal(envelopeHash(dummy), named(file, "recipient_envelope_hash").hash);
   const encoded = encodeEnvelope(dummy);
-  const parsedEnvelope = parseEnvelope(encoded);
+  const parsedEnvelope = decodeEnvelope(encoded);
   assert.equal(parsedEnvelope.purpose, "recipient");
   assert.equal(parsedEnvelope.keyVersion, 0n);
   assert.equal(envelopeHash(parsedEnvelope), named(file, "recipient_envelope_hash").hash);
@@ -193,18 +214,17 @@ test("TypeScript opens the committed recipient HPKE envelope and hashes the dumm
 test("recipient HPKE open rejects a tampered AAD", () => {
   const file = loadJson(PROTOCOL);
   const sealed = named(file, "recipient_hpke_seal_open");
-  const aad = Buffer.from(parseHex(sealed.aad));
-  aad[aad.length - 1] ^= 0x01;
-  throwsCode(
-    () =>
-      openRecipientNote({
-        recipientIkm: sealed.recipient_ikm,
-        encapsulatedKey: sealed.encapsulated_key,
-        ciphertext: sealed.ciphertext,
-        info: sealed.info,
-        aad: hex(aad),
-      }),
-    "CIPHERTEXT_INVALID",
+  const facts = vectorRecipientFacts(sealed);
+  const commitment = Buffer.from(parseHex(facts.commitment));
+  commitment[commitment.length - 1] ^= 0x01;
+  assert.equal(
+    openRecipientNote({
+      ...facts,
+      commitment: hex(commitment),
+      ikm: sealed.recipient_ikm,
+      envelope: vectorRecipientEnvelope(sealed),
+    }),
+    null,
   );
 });
 
@@ -281,17 +301,13 @@ function sampleNotePlaintext(account) {
 function sealedEvent(account, overrides = {}) {
   const binding = fixtureBinding();
   const plaintext = sampleNotePlaintext(account);
-  const aad = recipientAad({
+  const sealed = sealRecipientNote({
     ...binding,
     outputIndex: 0,
-    outputCommitment: plaintext.commitment,
-    envelopeVersion: 1,
-  });
-  const sealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"61".repeat(32)}`,
-    aad,
-    plaintext,
+    commitment: plaintext.commitment,
+    recipientPublicKey: account.x25519PublicKey,
+    ephemeralSeed: `0x${"61".repeat(32)}`,
+    note: plaintext,
   });
   return {
     chainId: binding.chainId,
@@ -300,12 +316,7 @@ function sealedEvent(account, overrides = {}) {
     applicationId: binding.applicationId,
     outputIndex: 0,
     commitment: plaintext.commitment,
-    envelope: hex(encodeEnvelope({
-      purpose: "recipient",
-      keyVersion: 0n,
-      encapsulatedKey: sealed.encapsulatedKey,
-      ciphertext: sealed.ciphertext,
-    })),
+    envelope: sealed.bytes,
     blockNumber: 42,
     finalized: true,
     txHash: `0x${"ab".repeat(32)}`,
@@ -376,28 +387,19 @@ test("duplicate events are ignored and a commitment mismatch is rejected", async
 
   const fakeCommitment = `0x${"11".repeat(32)}`;
   const mismatchPlain = { ...sampleNotePlaintext(account), commitment: fakeCommitment };
-  const mismatchAad = recipientAad({
+  const mismatchSealed = sealRecipientNote({
     ...fixtureBinding(),
     outputIndex: 0,
-    outputCommitment: fakeCommitment,
-    envelopeVersion: 1,
-  });
-  const mismatchSealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"62".repeat(32)}`,
-    aad: mismatchAad,
-    plaintext: mismatchPlain,
+    commitment: fakeCommitment,
+    recipientPublicKey: account.x25519PublicKey,
+    ephemeralSeed: `0x${"62".repeat(32)}`,
+    note: mismatchPlain,
   });
   const tampered = {
     ...event,
     txHash: `0x${"cd".repeat(32)}`,
     commitment: fakeCommitment,
-    envelope: hex(encodeEnvelope({
-      purpose: "recipient",
-      keyVersion: 0n,
-      encapsulatedKey: mismatchSealed.encapsulatedKey,
-      ciphertext: mismatchSealed.ciphertext,
-    })),
+    envelope: mismatchSealed.bytes,
   };
   await assert.rejects(() => vault.ingest(tampered), (error) => {
     assert.equal(error instanceof SdkError, true);

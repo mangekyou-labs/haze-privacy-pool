@@ -1,8 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { encodeEnvelope, parseEnvelope, RECIPIENT_INFO } from "./envelope.ts";
+import { openRecipientNote } from "./envelope.ts";
 import { SdkError } from "./errors.ts";
-import { parseHex, toHex, u64be } from "./field.ts";
-import { openRecipientNote, parseRecipientPlaintext, recipientAad } from "./hpke.ts";
+import { parseHex, u64be } from "./field.ts";
 import { encryptionKeyHash, noteCommitment, notePublicKey } from "./note.ts";
 import type { ObjectStore } from "./providers.ts";
 import { deriveShieldedAccount, type ShieldedAccount, type ShieldedAccountRequest } from "./prover.ts";
@@ -238,24 +237,19 @@ export function createLocalVault(input: { store: ObjectStore; account: VaultAcco
       if (seen.has(id)) {
         return { accepted: false, note: notes.find((note) => eventId(note) === id) };
       }
-      const envelope = parseEnvelope(parseHex(event.envelope));
-      const aad = recipientAad({
+      const plaintext = openRecipientNote({
         chainId: event.chainId,
         pool: event.pool,
         poolVersion: event.poolVersion,
         applicationId: event.applicationId,
         outputIndex: event.outputIndex,
-        outputCommitment: event.commitment,
-        envelopeVersion: 1,
+        commitment: event.commitment,
+        ikm: input.account.x25519Secret,
+        envelope: event.envelope,
       });
-      const opened = openRecipientNote({
-        recipientIkm: input.account.x25519Secret,
-        encapsulatedKey: envelope.encapsulatedKey,
-        ciphertext: envelope.ciphertext,
-        info: RECIPIENT_INFO,
-        aad,
-      });
-      const plaintext = parseRecipientPlaintext(opened);
+      if (!plaintext) {
+        throw new SdkError("CIPHERTEXT_INVALID");
+      }
       const recomputed = noteCommitment({
         chainId: event.chainId,
         pool: event.pool,
@@ -298,13 +292,4 @@ export function createLocalVault(input: { store: ObjectStore; account: VaultAcco
       return recovered;
     },
   };
-}
-
-export function encodeRecipientEnvelope(envelope: {
-  purpose: "recipient" | "audit";
-  keyVersion: bigint;
-  encapsulatedKey: string;
-  ciphertext: string;
-}): Uint8Array {
-  return encodeEnvelope(envelope);
 }

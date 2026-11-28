@@ -5,8 +5,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { decodeHazeAddress, encodeHazeAddress } from "../sdk/typescript/src/address.ts";
 import { SdkError } from "../sdk/typescript/src/errors.ts";
-import { encodeEnvelope } from "../sdk/typescript/src/envelope.ts";
-import { recipientAad, sealRecipientNote } from "../sdk/typescript/src/hpke.ts";
+import { sealRecipientNote } from "../sdk/typescript/src/envelope.ts";
 import { intentStructHash } from "../sdk/typescript/src/eip712.ts";
 import { EMERGENCY_EXIT_COOLDOWN } from "../sdk/typescript/src/emergency.ts";
 import { noteCommitment } from "../sdk/typescript/src/note.ts";
@@ -178,10 +177,6 @@ function accountRequest(address = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf") 
   };
 }
 
-function hex(bytes) {
-  return `0x${Buffer.from(bytes).toString("hex")}`;
-}
-
 function sealedEvent(account, overrides = {}) {
   const binding = fixtureBinding();
   const blinding = `0x${"00".repeat(31)}02`;
@@ -202,17 +197,13 @@ function sealedEvent(account, overrides = {}) {
     poolVersion: binding.poolVersion,
     commitment,
   };
-  const aad = recipientAad({
+  const sealed = sealRecipientNote({
     ...binding,
     outputIndex: 0,
-    outputCommitment: commitment,
-    envelopeVersion: 1,
-  });
-  const sealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"61".repeat(32)}`,
-    aad,
-    plaintext,
+    commitment,
+    recipientPublicKey: account.x25519PublicKey,
+    ephemeralSeed: `0x${"61".repeat(32)}`,
+    note: plaintext,
   });
   return {
     chainId: binding.chainId,
@@ -221,14 +212,7 @@ function sealedEvent(account, overrides = {}) {
     applicationId: binding.applicationId,
     outputIndex: 0,
     commitment,
-    envelope: hex(
-      encodeEnvelope({
-        purpose: "recipient",
-        keyVersion: 0n,
-        encapsulatedKey: sealed.encapsulatedKey,
-        ciphertext: sealed.ciphertext,
-      }),
-    ),
+    envelope: sealed.bytes,
     blockNumber: 42,
     finalized: true,
     txHash: `0x${"ab".repeat(32)}`,

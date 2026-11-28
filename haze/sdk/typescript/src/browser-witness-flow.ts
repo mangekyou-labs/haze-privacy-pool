@@ -1,26 +1,35 @@
-import { concatBytes, hexToBuf, toHex } from "./abi.ts";
+import { toHex } from "./abi.ts";
 import { encodeBrowserAuditRecord, type BrowserAuditFacts } from "./browser-audit.ts";
-import { browserAuditAad, deriveBrowserX25519PublicKey, encodeBrowserEnvelope, sealBrowserHpke, sealBrowserHpkeToPublicKey } from "./browser-crypto.ts";
 import { generateBrowserSecrets, type BrowserSecrets } from "./browser-prover.ts";
-import { BN254_R, fieldToHex, u64be } from "./field.ts";
-import { keccak256 } from "./keccak.ts";
+import { deriveEnvelopePublicKey, sealAuditRecord, sealRecipientNote, type SealedEnvelope } from "./envelope.ts";
+import { BN254_R, fieldToHex } from "./field.ts";
 import { decodeHazeAddress, requireAddressBinding, type HazeAddress } from "./address.ts";
 import { SdkError } from "./errors.ts";
-import { encodeRecipientPlaintext } from "./note.ts";
-const text = new TextEncoder();
-const RECIPIENT_INFO = text.encode("haze/avalanche/v1/recipient-note");
-const AUDIT_INFO = text.encode("haze/avalanche/v1/audit-record");
-type EnvelopeBinding = { hash: string; bytes: string };
 type Witness = { circom: Record<string, any>; auditFacts: BrowserAuditFacts; actionReference: string; note: Record<string, any> | null; recipientNote?: Record<string, any> | null; membershipRoot: string; envelopes: Record<string, string> };
 type WitnessFactory = (input: Record<string, unknown>) => Witness;
+type PoolInput = { chainId: number; pool: string; poolVersion: string; applicationId: string };
+const NO_ENVELOPE: SealedEnvelope = { hash: `0x${"00".repeat(32)}`, bytes: "0x" };
 
 function nonzeroField(bytes: Uint8Array) { return fieldToHex((BigInt(toHex(bytes)) % (BN254_R - 1n)) + 1n); }
-function envelope(purpose: "recipient" | "audit", keyVersion: bigint, sealed: { encapsulatedKey: Uint8Array; ciphertext: Uint8Array }): EnvelopeBinding {
-  const bytes = encodeBrowserEnvelope({ purpose, keyVersion, ...sealed });
-  return { bytes: toHex(bytes), hash: toHex(keccak256(bytes)) };
+/** Witness values may be hex or decimal field strings; envelopes need 32-byte hex. */
+function hex32(value: unknown) {
+  const raw = String(value ?? "");
+  if (raw === "") throw new SdkError("ENCODING_INVALID");
+  return raw.startsWith("0x") ? raw : fieldToHex(BigInt(raw));
 }
-function recipientAad(input: { chainId: number; pool: string; poolVersion: string; applicationId: string; outputCommitment: string; outputIndex?: number }) {
-  return concatBytes(u64be(input.chainId), hexToBuf(input.pool), hexToBuf(input.poolVersion), hexToBuf(input.applicationId), Uint8Array.of(input.outputIndex ?? 0), hexToBuf(input.outputCommitment), Uint8Array.of(1));
+function isZeroCommitment(value: string) { return value === "" || value === "0" || value === `0x${"00".repeat(32)}`; }
+function poolFacts(input: PoolInput) { return { chainId: input.chainId, pool: input.pool, poolVersion: input.poolVersion, applicationId: input.applicationId }; }
+function sealAudit(input: PoolInput & { auditPublicKey: Uint8Array; auditKeyVersion: bigint; caseTag: Uint8Array }, draft: Witness, secrets: BrowserSecrets) {
+  return sealAuditRecord({
+    ...poolFacts(input),
+    keyVersion: input.auditKeyVersion,
+    auditDataCommitment: hex32(draft.circom.auditDataCommitment),
+    action: draft.auditFacts.action,
+    actionReference: toHex(secrets.actionReference),
+    recipientPublicKey: input.auditPublicKey,
+    ephemeralSeed: secrets.auditHpkeSeed,
+    plaintext: encodeBrowserAuditRecord(draft.auditFacts, input.caseTag),
+  });
 }
 
 /** Construct recipient and audit envelopes around canonical witness facts, entirely in the browser. */
@@ -31,18 +40,19 @@ export function buildSealedBrowserWitness(input: {
   const secrets = input.secrets ?? generateBrowserSecrets(input.browserCrypto);
   const noteSecret = nonzeroField(secrets.noteSecret); const blinding = nonzeroField(secrets.blinding);
   const actionReference = toHex(secrets.actionReference); const auditSalt = nonzeroField(secrets.auditSalt);
-  const x25519 = toHex(deriveBrowserX25519PublicKey(secrets.noteSecret));
+  const x25519 = deriveEnvelopePublicKey(secrets.noteSecret);
   const base = { ...input.witnessInput, secret: noteSecret, blinding, x25519, actionReference, auditSalt };
   const initial = input.buildWitness(base);
-  const outCommitment = String(initial.circom?.outputCommitment0 ?? "");
-  const hasOutputNote = outCommitment !== "" && outCommitment !== "0" && outCommitment !== `0x${"00".repeat(32)}`;
   const note = initial.note as Record<string, string | number>;
-  const recipient = hasOutputNote
-    ? envelope("recipient", 0n, sealBrowserHpke({ recipientIkm: secrets.noteSecret, ephemeralSeed: secrets.recipientHpkeSeed, plaintext: encodeRecipientPlaintext({ value: Number(note.value), blinding, notePublicKey: String(note.npk), encryptionKeyHash: String(note.enc), applicationId: input.applicationId, poolVersion: input.poolVersion, commitment: String(note.commitment) }), info: RECIPIENT_INFO, aad: recipientAad({ ...input, outputCommitment: String(note.commitment) }) }))
-    : { hash: `0x${"00".repeat(32)}`, bytes: "0x" };
+  const recipient = isZeroCommitment(String(initial.circom?.outputCommitment0 ?? ""))
+    ? NO_ENVELOPE
+    : sealRecipientNote({
+      ...poolFacts(input), outputIndex: 0, commitment: hex32(note.commitment),
+      recipientPublicKey: x25519, ephemeralSeed: secrets.recipientHpkeSeed,
+      note: { value: BigInt(note.value), blinding, notePublicKey: hex32(note.npk), encryptionKeyHash: hex32(note.enc), applicationId: input.applicationId, poolVersion: input.poolVersion, commitment: hex32(note.commitment) },
+    });
   const draft = input.buildWitness({ ...base, recipientEnvelope0: recipient });
-  const auditPlaintext = encodeBrowserAuditRecord(draft.auditFacts, input.caseTag);
-  const audit = envelope("audit", input.auditKeyVersion, sealBrowserHpkeToPublicKey({ recipientPublicKey: input.auditPublicKey, ephemeralSeed: secrets.auditHpkeSeed, plaintext: auditPlaintext, info: AUDIT_INFO, aad: browserAuditAad({ chainId: BigInt(input.chainId), pool: hexToBuf(input.pool), poolVersion: hexToBuf(input.poolVersion), applicationId: hexToBuf(input.applicationId), keyVersion: input.auditKeyVersion, auditDataCommitment: hexToBuf(draft.circom.auditDataCommitment), action: draft.auditFacts.action, actionReference: secrets.actionReference }) }));
+  const audit = sealAudit(input, draft, secrets);
   const final = input.buildWitness({ ...base, recipientEnvelope0: recipient, auditEnvelope: audit });
   if (final.actionReference.toLowerCase() !== actionReference.toLowerCase() || final.auditFacts.actionReference.toLowerCase() !== actionReference.toLowerCase()
     || final.envelopes.recipientCiphertextHash0.toLowerCase() !== recipient.hash.toLowerCase() || final.envelopes.auditCiphertextHash.toLowerCase() !== audit.hash.toLowerCase()
@@ -94,7 +104,7 @@ export function buildSealedBrowserTransferWitness(input: {
   const recipientBlinding = nonzeroField(secrets.recipientBlinding);
   const changeSecret = nonzeroField(secrets.noteSecret);
   const changeBlinding = nonzeroField(secrets.blinding);
-  const changeX25519 = toHex(deriveBrowserX25519PublicKey(secrets.noteSecret));
+  const changeX25519 = deriveEnvelopePublicKey(secrets.noteSecret);
 
   const base = {
     ...input.witnessInput,
@@ -116,82 +126,51 @@ export function buildSealedBrowserTransferWitness(input: {
   };
   const initial = input.buildWitness(base);
 
-  const outCommitment0 = String(initial.circom?.outputCommitment0 ?? "");
-  const recipientPlaintext = encodeRecipientPlaintext({
-    value: sendAmount,
-    blinding: recipientBlinding,
-    notePublicKey: String(initial.recipientNote?.npk ?? recipient.notePublicKey),
-    encryptionKeyHash: String(initial.recipientNote?.enc ?? ""),
-    applicationId: input.applicationId,
-    poolVersion: input.poolVersion,
+  const outCommitment0 = hex32(initial.circom?.outputCommitment0);
+  const recipientEnvelope0 = sealRecipientNote({
+    ...poolFacts(input),
+    outputIndex: 0,
     commitment: outCommitment0,
-    spendingSecret: recipientSecret,
+    recipientPublicKey: recipient.x25519PublicKey,
+    ephemeralSeed: secrets.recipientHpkeSeed,
+    note: {
+      value: BigInt(sendAmount),
+      blinding: recipientBlinding,
+      notePublicKey: hex32(initial.recipientNote?.npk ?? recipient.notePublicKey),
+      encryptionKeyHash: hex32(initial.recipientNote?.enc),
+      applicationId: input.applicationId,
+      poolVersion: input.poolVersion,
+      commitment: outCommitment0,
+      spendingSecret: recipientSecret,
+    },
   });
-  const recipientEnvelope0 = envelope(
-    "recipient",
-    0n,
-    sealBrowserHpkeToPublicKey({
-      recipientPublicKey: hexToBuf(recipient.x25519PublicKey),
-      ephemeralSeed: secrets.recipientHpkeSeed,
-      plaintext: recipientPlaintext,
-      info: RECIPIENT_INFO,
-      aad: recipientAad({ ...input, outputIndex: 0, outputCommitment: outCommitment0 }),
-    }),
-  );
 
   const outCommitment1 = String(initial.circom?.outputCommitment1 ?? "");
-  const hasChange =
-    outCommitment1 !== "" &&
-    outCommitment1 !== "0" &&
-    outCommitment1 !== `0x${"00".repeat(32)}`;
-  const recipientEnvelope1 = hasChange
-    ? envelope(
-        "recipient",
-        0n,
-        sealBrowserHpke({
-          recipientIkm: secrets.noteSecret,
-          ephemeralSeed: secrets.recipientHpkeSeed,
-          plaintext: encodeRecipientPlaintext({
-            value: noteValue - sendAmount,
-            blinding: changeBlinding,
-            notePublicKey: String(initial.note?.npk ?? ""),
-            encryptionKeyHash: String(initial.note?.enc ?? ""),
-            applicationId: input.applicationId,
-            poolVersion: input.poolVersion,
-            commitment: outCommitment1,
-          }),
-          info: RECIPIENT_INFO,
-          aad: recipientAad({ ...input, outputIndex: 1, outputCommitment: outCommitment1 }),
-        }),
-      )
-    : { hash: `0x${"00".repeat(32)}`, bytes: "0x" };
+  const recipientEnvelope1 = isZeroCommitment(outCommitment1)
+    ? NO_ENVELOPE
+    : sealRecipientNote({
+        ...poolFacts(input),
+        outputIndex: 1,
+        commitment: hex32(outCommitment1),
+        recipientPublicKey: changeX25519,
+        ephemeralSeed: secrets.recipientHpkeSeed,
+        note: {
+          value: BigInt(noteValue - sendAmount),
+          blinding: changeBlinding,
+          notePublicKey: hex32(initial.note?.npk),
+          encryptionKeyHash: hex32(initial.note?.enc),
+          applicationId: input.applicationId,
+          poolVersion: input.poolVersion,
+          commitment: hex32(outCommitment1),
+        },
+      });
 
   const draft = input.buildWitness({
     ...base,
     recipientEnvelope0,
     recipientEnvelope1,
   });
-  const auditPlaintext = encodeBrowserAuditRecord(draft.auditFacts, input.caseTag);
-  const audit = envelope(
-    "audit",
-    input.auditKeyVersion,
-    sealBrowserHpkeToPublicKey({
-      recipientPublicKey: input.auditPublicKey,
-      ephemeralSeed: secrets.auditHpkeSeed,
-      plaintext: auditPlaintext,
-      info: AUDIT_INFO,
-      aad: browserAuditAad({
-        chainId: BigInt(input.chainId),
-        pool: hexToBuf(input.pool),
-        poolVersion: hexToBuf(input.poolVersion),
-        applicationId: hexToBuf(input.applicationId),
-        keyVersion: input.auditKeyVersion,
-        auditDataCommitment: hexToBuf(draft.circom.auditDataCommitment),
-        action: draft.auditFacts.action,
-        actionReference: secrets.actionReference,
-      }),
-    }),
-  );
+  const audit = sealAudit(input, draft, secrets);
   const final = input.buildWitness({
     ...base,
     recipientEnvelope0,

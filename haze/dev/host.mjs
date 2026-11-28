@@ -5,11 +5,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleStack } from "./stack.mjs";
 import { decodeHazeAddress } from "../sdk/typescript/src/address.ts";
-import { encodeEnvelope } from "../sdk/typescript/src/envelope.ts";
+import { sealRecipientNote } from "../sdk/typescript/src/envelope.ts";
 import { intentStructHash } from "../sdk/typescript/src/eip712.ts";
 import { SdkError } from "../sdk/typescript/src/errors.ts";
 import { createGatekeeperClient } from "../sdk/typescript/src/gatekeeper.ts";
-import { recipientAad, sealRecipientNote } from "../sdk/typescript/src/hpke.ts";
 import { HAZE_PRODUCT_ID } from "../sdk/typescript/src/identity.ts";
 import { hashManifest } from "../sdk/typescript/src/manifest.ts";
 import { noteCommitment } from "../sdk/typescript/src/note.ts";
@@ -210,10 +209,6 @@ function createClock(start = 1_700_000_000) {
   };
 }
 
-function hex(bytes) {
-  return `0x${Buffer.from(bytes).toString("hex")}`;
-}
-
 function sealedEvent(account, applicationId = APP_A) {
   const binding = fixtureBinding(applicationId);
   const blinding = `0x${"00".repeat(31)}02`;
@@ -234,17 +229,13 @@ function sealedEvent(account, applicationId = APP_A) {
     poolVersion: binding.poolVersion,
     commitment,
   };
-  const aad = recipientAad({
+  const sealed = sealRecipientNote({
     ...binding,
     outputIndex: 0,
-    outputCommitment: commitment,
-    envelopeVersion: 1,
-  });
-  const sealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"61".repeat(32)}`,
-    aad,
-    plaintext,
+    commitment,
+    recipientPublicKey: account.x25519PublicKey,
+    ephemeralSeed: `0x${"61".repeat(32)}`,
+    note: plaintext,
   });
   return {
     chainId: binding.chainId,
@@ -253,14 +244,7 @@ function sealedEvent(account, applicationId = APP_A) {
     applicationId: binding.applicationId,
     outputIndex: 0,
     commitment,
-    envelope: hex(
-      encodeEnvelope({
-        purpose: "recipient",
-        keyVersion: 0n,
-        encapsulatedKey: sealed.encapsulatedKey,
-        ciphertext: sealed.ciphertext,
-      }),
-    ),
+    envelope: sealed.bytes,
     blockNumber: 42,
     finalized: true,
     txHash: `0x${"ab".repeat(32)}`,

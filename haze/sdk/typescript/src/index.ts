@@ -46,8 +46,19 @@ export {
   requireAddressBinding,
 } from "./address.ts";
 export type { HazeAddress } from "./address.ts";
-export { AUDIT_INFO, encodeEnvelope, envelopeHash, parseEnvelope } from "./envelope.ts";
-export type { Envelope, EnvelopePurpose } from "./envelope.ts";
+export {
+  decodeEnvelope,
+  deriveEnvelopePublicKey,
+  encodeEnvelope,
+  envelopeHash,
+  openAuditRecord as openAuditEnvelope,
+  openRecipientNote,
+  sealAuditRecord as sealAuditEnvelope,
+  sealRecipientNote,
+} from "./envelope.ts";
+export type { Envelope, EnvelopePurpose, RecipientPlaintext, SealedEnvelope } from "./envelope.ts";
+export { createWalletScanner, keyValueScanStateStore, rpcLogSource, scanLogs } from "./wallet-scanner.ts";
+export type { DiscoveredNote, PoolLogSource, RejectedNote, ScanState, ScanStateStore, TreeLeaf, WalletScan } from "./wallet-scanner.ts";
 export {
   DEVELOPMENT_AUDIT_IKM,
   DEVELOPMENT_AUDIT_KEY_VERSION,
@@ -60,16 +71,6 @@ export {
   sealAuditRecord,
 } from "./audit.ts";
 export type { AuditCommitmentInput, AuditRecord } from "./audit.ts";
-export {
-  deriveX25519KeyPair,
-  openAuditEnvelope,
-  openRecipientNote,
-  parseRecipientPlaintext,
-  recipientAad,
-  sealAuditEnvelope,
-  sealRecipientNote,
-} from "./hpke.ts";
-export type { RecipientPlaintext } from "./hpke.ts";
 export { encryptionKeyHash, noteCommitment, notePublicKey, nullifier } from "./note.ts";
 export {
   applicationMember,

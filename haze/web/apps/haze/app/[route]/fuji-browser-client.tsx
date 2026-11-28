@@ -3,14 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useWalletSession } from "../wallet-session-provider";
-import { concatBytes, functionSelector, hexToBuf } from "../../../../../sdk/typescript/src/abi.ts";
-import { u64be } from "../../../../../sdk/typescript/src/field.ts";
-import {
-  decodeBrowserEnvelope,
-  openBrowserHpke,
-  parseBrowserRecipientPlaintext,
-  type BrowserShieldedAccount,
-} from "../../../../../sdk/typescript/src/browser-crypto.ts";
+import { functionSelector } from "../../../../../sdk/typescript/src/abi.ts";
+import { type BrowserShieldedAccount } from "../../../../../sdk/typescript/src/browser-crypto.ts";
 import {
   encodeBrowserFujiSpend,
   encodeBrowserGroth16Proof,
@@ -22,6 +16,7 @@ import {
 import { executeFujiBrowserTransaction, updateFujiMembershipRoot } from "../../../../../sdk/typescript/src/browser-fuji-flow.ts";
 import {
   createBrowserOperationVault,
+  createIndexedDbOperationStore,
   type BrowserOperation,
   type BrowserOperationVault,
 } from "../../../../../sdk/typescript/src/browser-operation-vault.ts";
@@ -29,10 +24,10 @@ import { createBrowserProver, generateBrowserSecrets } from "../../../../../sdk/
 import { buildSealedBrowserTransferWitness, buildSealedBrowserWitness } from "../../../../../sdk/typescript/src/browser-witness-flow.ts";
 import { emergencyExitRequestId } from "../../../../../sdk/typescript/src/emergency.ts";
 import { createFujiMembershipStore, type FujiMembershipStore } from "../../../../../sdk/typescript/src/fuji-membership-store.ts";
-import { PRIVATE_TRANSACTION_TOPIC, decodePrivateTransaction, reconcileFujiOperation, recoverFujiOperation, type FujiLog, type FujiReceipt } from "../../../../../sdk/typescript/src/fuji-reconciliation.ts";
+import { reconcileFujiOperation, recoverFujiOperation, type FujiReceipt } from "../../../../../sdk/typescript/src/fuji-reconciliation.ts";
 import { classifyBrowserError, type BrowserErrorCategory } from "../../../../../sdk/typescript/src/fuji-browser-error.ts";
-import { noteCommitment, nullifier } from "../../../../../sdk/typescript/src/note.ts";
 import { DEFAULT_HAZE_AUDIT_PUBLIC_KEY } from "../../../../../sdk/typescript/src/render-disclosure.ts";
+import { createWalletScanner, keyValueScanStateStore, rpcLogSource } from "../../../../../sdk/typescript/src/wallet-scanner.ts";
 import { buildLiveDepositWitness, buildLiveSwapWitness, buildLiveTransferWitness, buildLiveWithdrawWitness } from "../../../../../dev/operator-circuit-witness.mjs";
 
 const CHAIN_ID = 43113;
@@ -58,7 +53,8 @@ const word = (value: string) => `0x${value.replace(/^0x/, "").padStart(64, "0")}
 function ethereum(): Ethereum { const provider = (globalThis as typeof globalThis & { ethereum?: Ethereum }).ethereum; if (!provider) throw new Error("WALLET_UNAVAILABLE"); return provider; }
 function words(value: string) { return value.replace(/^0x/, "").match(/.{64}/g) ?? []; }
 function snapshot(app: string, version: string, root: string) { const values = words(app); const start = BigInt(`0x${values[0] ?? "0"}`) === 32n ? 1 : 0; return { membershipRoot: `0x${values[start + 4]}`, membershipVersion: BigInt(`0x${values[start + 5]}`), hazePolicyVersion: BigInt(version), hazeBlocklistRoot: word(root) }; }
-function binding(operation: BrowserOperation, wallet: string, poolAddr = POOL_B002, poolVer = POOL_VERSION_B002) { return { chainId: CHAIN_ID, pool: poolAddr, poolVersion: poolVer, applicationId: APPLICATION_ID, user: wallet, action: operation.kind === "deposit" ? 1 : 3, commitment: operation.kind === "deposit" ? String(operation.note.commitment ?? "") : undefined, nullifier: operation.kind === "withdrawal" ? String(operation.note.nullifier ?? "") : undefined, kind: operation.kind, transactionHash: typeof operation.transaction.hash === "string" && operation.transaction.hash !== "pending" ? operation.transaction.hash : undefined } as const; }
+const KIND_ACTION: Partial<Record<BrowserOperation["kind"], number>> = { deposit: 1, transfer: 2, withdrawal: 3, swap: 4 };
+function binding(operation: BrowserOperation, wallet: string, poolAddr = POOL_B002, poolVer = POOL_VERSION_B002) { return { chainId: CHAIN_ID, pool: poolAddr, poolVersion: poolVer, applicationId: APPLICATION_ID, user: wallet, action: typeof operation.transaction.action === "number" ? operation.transaction.action : KIND_ACTION[operation.kind] ?? 3, commitment: operation.kind === "deposit" ? String(operation.note.commitment ?? "") : undefined, nullifier: operation.kind === "withdrawal" ? String(operation.note.nullifier ?? "") : undefined, kind: operation.kind, transactionHash: typeof operation.transaction.hash === "string" && operation.transaction.hash !== "pending" ? operation.transaction.hash : undefined } as const; }
 
 export function FujiBrowserClient({ route }: { route: string }) {
   const {
@@ -114,17 +110,22 @@ export function FujiBrowserClient({ route }: { route: string }) {
     await rpc("eth_call", [{ to: POLICY_REGISTRY, data: functionSelector("activeRoot()") }, "latest"]) as string,
   ), [rpc]);
 
-  const treeLeaves = useCallback(async (poolAddress = POOL_B002) => {
-    const logs = await rpc("eth_getLogs", [{ address: poolAddress, fromBlock: "0x0", toBlock: "latest", topics: [PRIVATE_TRANSACTION_TOPIC, APPLICATION_ID] }]) as FujiLog[];
-    const leaves: { leafIndex: number; commitment: string }[] = [];
-    for (const log of logs) {
-      const event = decodePrivateTransaction(log);
-      for (const commitment of [event?.outputCommitment0, event?.outputCommitment1]) {
-        if (commitment && BigInt(commitment) !== 0n) leaves.push({ leafIndex: leaves.length, commitment });
-      }
-    }
-    return leaves;
-  }, [rpc]);
+  const scanStore = useRef<ReturnType<typeof createIndexedDbOperationStore> | undefined>(undefined);
+  const scanner = useCallback((poolAddress = POOL_B002, poolVersion = POOL_VERSION_B002) => {
+    scanStore.current ??= createIndexedDbOperationStore({ databaseName: "haze-fuji-scan-v1" });
+    const key = `scan:${CHAIN_ID}:${poolAddress.toLowerCase()}:${(wallet ?? "").toLowerCase()}`;
+    return createWalletScanner({
+      chainId: CHAIN_ID,
+      pool: poolAddress,
+      poolVersion,
+      applicationId: APPLICATION_ID,
+      source: rpcLogSource(rpc, poolAddress),
+      store: keyValueScanStateStore(scanStore.current, key),
+    });
+  }, [rpc, wallet]);
+
+  // Leaves only: without the scan key the scanner does not move its cursor, so no note is skipped.
+  const treeLeaves = useCallback(async (poolAddress = POOL_B002) => (await scanner(poolAddress).scan()).state.leaves, [scanner]);
 
   const loadVaultNotes = useCallback(async (active: BrowserOperationVault) => {
     const list = await active.list();
@@ -146,90 +147,48 @@ export function FujiBrowserClient({ route }: { route: string }) {
       }
     }
 
-    // Inbound note discovery: scan PrivateTransaction events for notes encrypted to our x25519 key
+    // Inbound note discovery: one pass over pool logs from the stored cursor.
+    let scanProblem = "";
     if (account) {
       try {
-        const logs = (await rpc("eth_getLogs", [
-          { address: POOL_B002, fromBlock: "0x0", toBlock: "latest", topics: [PRIVATE_TRANSACTION_TOPIC, APPLICATION_ID] },
-        ])) as FujiLog[];
-        let leafIdx = 0;
-        for (const log of logs) {
-          const event = decodePrivateTransaction(log);
-          if (!event) continue;
-          const outs = [
-            { commitment: event.outputCommitment0, envelope: extractLogEnvelope(log.data, 13), index: 0 },
-            { commitment: event.outputCommitment1, envelope: extractLogEnvelope(log.data, 14), index: 1 },
-          ];
-          for (const out of outs) {
-            if (!out.commitment || BigInt(out.commitment) === 0n || !out.envelope || out.envelope.ciphertext.length === 0) {
-              continue;
-            }
-            const curLeafIndex = leafIdx;
-            leafIdx += 1;
-            try {
-              const aad = concatBytes(
-                u64be(CHAIN_ID),
-                hexToBuf(POOL_B002),
-                hexToBuf(APPLICATION_ID),
-                hexToBuf(POOL_VERSION_B002),
-                hexToBuf(out.commitment),
-              );
-              const plaintext = await openBrowserHpke({
-                recipientPrivateKey: account.x25519PrivateKey,
-                senderPublicKey: out.envelope.encapsulatedKey,
-                ciphertext: out.envelope.ciphertext,
-                aad,
-              });
-              const noteData = parseBrowserRecipientPlaintext(plaintext);
-              const localCommitment = noteCommitment({
-                spendingPublicKey: notePublicKey(noteData.spendingSecret),
-                x25519PublicKey: noteData.x25519PublicKey,
-                value: noteData.value,
-                nullifierSecret: noteData.nullifierSecret,
-              });
-              if (localCommitment.toLowerCase() === out.commitment.toLowerCase()) {
-                const localNullifier = nullifier({
-                  nullifierSecret: noteData.nullifierSecret,
-                  leafIndex: curLeafIndex,
-                });
-                const noteId = `recovered_${localCommitment.slice(0, 10)}`;
-                const existing = await active.get(noteId);
-                if (!existing) {
-                  await active.create({
-                    id: noteId,
-                    kind: "deposit",
-                    note: {
-                      spendingSecret: noteData.spendingSecret,
-                      nullifierSecret: noteData.nullifierSecret,
-                      x25519PublicKey: noteData.x25519PublicKey,
-                      value: noteData.value,
-                      commitment: localCommitment,
-                      nullifier: localNullifier,
-                      spendable: true,
-                    },
-                    transaction: {
-                      actionReference: noteId,
-                      commitment: localCommitment,
-                      nullifier: localNullifier,
-                    },
-                  });
-                  await active.transition(noteId, "confirmed", { recoveredInbound: true });
-                }
-              }
-            } catch {
-              // Not encrypted to us, safely ignore
-            }
-          }
+        const scan = await scanner(POOL_B002, POOL_VERSION_B002).scan(account.x25519Secret);
+        for (const found of scan.notes) {
+          const noteId = `recovered_${found.commitment.slice(0, 10)}`;
+          if (await active.get(noteId)) continue;
+          await active.create({
+            id: noteId,
+            kind: "deposit",
+            note: {
+              value: Number(found.value),
+              secret: found.spendingSecret,
+              blinding: found.blinding,
+              x25519: account.x25519PublicKey,
+              npk: found.notePublicKey,
+              enc: found.encryptionKeyHash,
+              commitment: found.commitment,
+              nullifier: found.nullifier,
+              leafIndex: found.leafIndex,
+              spendable: true,
+            },
+            transaction: { actionReference: noteId, commitment: found.commitment, nullifier: found.nullifier, transactionHash: found.transactionHash },
+          });
+          await active.transition(noteId, "confirmed", { recoveredInbound: true });
         }
-      } catch {
-        // Log scan failure handled gracefully
+        const spent = new Set(scan.state.spentNullifiers);
+        for (const operation of await active.list()) {
+          const own = typeof operation.note.nullifier === "string" ? operation.note.nullifier.toLowerCase() : "";
+          if (operation.state === "confirmed" && operation.note.spendable !== false && spent.has(own)) await active.consumeConfirmedNote(operation.id);
+        }
+        if (scan.rejected.length > 0) scanProblem = ` ${scan.rejected.length} note(s) addressed to you could not be used (${[...new Set(scan.rejected.map((item) => item.reason))].join(", ")}).`;
+      } catch (error) {
+        scanProblem = ` Note scan failed: ${error instanceof Error ? error.message : "UNKNOWN"}.`;
       }
     }
 
     await loadVaultNotes(active);
     setTransactionStatus("ready");
-    setMessage("Vault recovered.");
-  }, [loadVaultNotes, rpc]);
+    setMessage(`Vault recovered.${scanProblem}`);
+  }, [loadVaultNotes, rpc, scanner]);
 
   // Synchronize vault and shielded account from WalletSessionProvider
   useEffect(() => {
@@ -506,11 +465,13 @@ export function FujiBrowserClient({ route }: { route: string }) {
           ? { ...sealed.witness.note, spendable: false, depositOperationId: deposit?.id }
           : { ...sealed.witness.note, spendable: true };
 
+      const actionId: 1 | 2 | 3 | 4 = isWithdrawal ? 3 : isSend ? 2 : isSwap ? 4 : 1;
       const operation = await activeVault.create({
         id: operationId,
         kind: isWithdrawal ? "withdrawal" : isSend ? "transfer" : "deposit",
         note: noteToPersist,
         transaction: {
+          action: actionId,
           actionReference: sealed.witness.actionReference,
           commitment: sealed.witness.note?.commitment ?? `0x${"00".repeat(32)}`,
           nullifier: sealed.witness.note?.nullifier ?? `0x${"00".repeat(32)}`,
@@ -524,7 +485,6 @@ export function FujiBrowserClient({ route }: { route: string }) {
       const proof = encodeBrowserGroth16Proof(await browserProver.proveSpend(sealed.witness.circom) as never);
       await activeVault.transition(operationId, "ready_to_submit", { proofReady: true });
 
-      const actionId: 1 | 2 | 3 | 4 = isWithdrawal ? 3 : isSend ? 2 : isSwap ? 4 : 1;
       const plan = planBrowserFujiSpend({
         witness: sealed.witness,
         user: wallet,
@@ -1044,22 +1004,4 @@ function formatAmount(value: string): string {
 
 function addressWordHex(address: string) {
   return `0x${address.replace(/^0x/, "").padStart(64, "0")}`;
-}
-
-function extractLogEnvelope(dataHex: string, wordIndex: number) {
-  try {
-    const raw = dataHex.replace(/^0x/, "");
-    if (raw.length < 16 * 64) return undefined;
-    const offsetHex = raw.slice(wordIndex * 64, (wordIndex + 1) * 64);
-    const byteOffset = Number(BigInt(`0x${offsetHex}`));
-    const charOffset = byteOffset * 2;
-    if (raw.length < charOffset + 64) return undefined;
-    const lenHex = raw.slice(charOffset, charOffset + 64);
-    const byteLength = Number(BigInt(`0x${lenHex}`));
-    const dataSlice = raw.slice(charOffset + 64, charOffset + 64 + byteLength * 2);
-    if (dataSlice.length < byteLength * 2) return undefined;
-    return decodeBrowserEnvelope(hexToBuf(`0x${dataSlice}`));
-  } catch {
-    return undefined;
-  }
 }

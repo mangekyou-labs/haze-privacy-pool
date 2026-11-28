@@ -22,11 +22,6 @@ import {
   buildLiveTransferWitness,
   buildLiveWithdrawWitness,
 } from "../dev/operator-circuit-witness.mjs";
-import {
-  decodeBrowserEnvelope,
-  openBrowserHpke,
-  parseBrowserRecipientPlaintext,
-} from "../sdk/typescript/src/browser-crypto.ts";
 import { noteCommitment } from "../sdk/typescript/src/note.ts";
 
 const HAZE = resolve(dirname(fileURLToPath(import.meta.url)), "..");

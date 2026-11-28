@@ -1,7 +1,7 @@
 import { rejectLowOrderX25519 } from "./address.ts";
 import { domainField, poolDomain } from "./domain.ts";
 import { SdkError } from "./errors.ts";
-import { bytes32Limbs, fieldFromHex, fieldFromU128, parseHex } from "./field.ts";
+import { bytes32Limbs, fieldFromHex, fieldFromU128 } from "./field.ts";
 import { poseidon2HashHex } from "./poseidon2.ts";
 
 export function notePublicKey(spendingSecret: string): string {
@@ -61,29 +61,5 @@ export function nullifier(input: {
     fieldFromHex(input.commitment),
     fieldFromU128(input.leafIndex),
     fieldFromHex(input.spendingSecret),
-  ]);
-}
-
-export function encodeRecipientPlaintext(plaintext: {
-  value: bigint | number;
-  blinding: string;
-  notePublicKey: string;
-  encryptionKeyHash: string;
-  applicationId: string;
-  poolVersion: string;
-  commitment: string;
-}): Buffer {
-  const value = typeof plaintext.value === "number" ? BigInt(plaintext.value) : plaintext.value;
-  const out = Buffer.alloc(8);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  view.setBigUint64(0, value, false);
-  return Buffer.concat([
-    out,
-    parseHex(plaintext.blinding),
-    parseHex(plaintext.notePublicKey),
-    parseHex(plaintext.encryptionKeyHash),
-    parseHex(plaintext.applicationId),
-    parseHex(plaintext.poolVersion),
-    parseHex(plaintext.commitment),
   ]);
 }
