@@ -87,8 +87,8 @@ export {
   parentNode,
   rootFromPath,
 } from "./merkle.ts";
-export { createLocalVault, createMemoryStore, deriveVaultAccount } from "./vault.ts";
-export type { NoteEvent, VaultAccount, VaultBinding, VaultNote } from "./vault.ts";
+export { deriveVaultAccount } from "./vault.ts";
+export type { VaultAccount } from "./vault.ts";
 
 export type {
   ChainRpc,

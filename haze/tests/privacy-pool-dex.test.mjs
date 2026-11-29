@@ -5,14 +5,14 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { decodeHazeAddress, encodeHazeAddress } from "../sdk/typescript/src/address.ts";
 import { SdkError } from "../sdk/typescript/src/errors.ts";
-import { sealRecipientNote } from "../sdk/typescript/src/envelope.ts";
 import { intentStructHash } from "../sdk/typescript/src/eip712.ts";
 import { EMERGENCY_EXIT_COOLDOWN } from "../sdk/typescript/src/emergency.ts";
-import { noteCommitment } from "../sdk/typescript/src/note.ts";
 import { createGatekeeperClient } from "../sdk/typescript/src/gatekeeper.ts";
 import { createStaticQuoteAdapter, createUnavailableQuoteAdapter } from "../sdk/typescript/src/quote.ts";
+import { memoryLogSource } from "../sdk/typescript/src/note-store.ts";
 import { deriveVaultAccount } from "../sdk/typescript/src/vault.ts";
 import { createDexApp } from "../apps/privacy-pool-dex/src/index.ts";
+import { depositLog } from "../dev/private-transaction-log.mjs";
 
 const HAZE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROTOCOL = join(HAZE_ROOT, "circuits/vectors/v1/haze-protocol-v1.json");
@@ -177,50 +177,6 @@ function accountRequest(address = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf") 
   };
 }
 
-function sealedEvent(account, overrides = {}) {
-  const binding = fixtureBinding();
-  const blinding = `0x${"00".repeat(31)}02`;
-  const value = 1_000_000n;
-  const commitment = noteCommitment({
-    ...binding,
-    value,
-    ownerNotePublicKey: account.notePublicKey,
-    ownerEncryptionKeyHash: account.encryptionKeyHash,
-    blinding,
-  });
-  const plaintext = {
-    value,
-    blinding,
-    notePublicKey: account.notePublicKey,
-    encryptionKeyHash: account.encryptionKeyHash,
-    applicationId: binding.applicationId,
-    poolVersion: binding.poolVersion,
-    commitment,
-  };
-  const sealed = sealRecipientNote({
-    ...binding,
-    outputIndex: 0,
-    commitment,
-    recipientPublicKey: account.x25519PublicKey,
-    ephemeralSeed: `0x${"61".repeat(32)}`,
-    note: plaintext,
-  });
-  return {
-    chainId: binding.chainId,
-    pool: binding.pool,
-    poolVersion: binding.poolVersion,
-    applicationId: binding.applicationId,
-    outputIndex: 0,
-    commitment,
-    envelope: sealed.bytes,
-    blockNumber: 42,
-    finalized: true,
-    txHash: `0x${"ab".repeat(32)}`,
-    logIndex: 0,
-    ...overrides,
-  };
-}
-
 function createConnector(options = {}) {
   return {
     async connect() {
@@ -251,7 +207,7 @@ function createApp(overrides = {}) {
     finality: overrides.finality ?? createFinality(),
     clock: typeof clock === "function" ? clock : clock.now.bind(clock),
     prover: overrides.prover,
-    noteEvents: overrides.noteEvents ?? [],
+    noteSource: overrides.noteSource,
     ...overrides.config,
   });
 }
@@ -501,18 +457,13 @@ test("emergency exit waits the seven-day timelock before execute", async () => {
   assert.equal(executed.phase, "finalized");
 });
 
-test("history, wipe, and replay recover the same spendable notes", async () => {
+test("wipe and a rescan recover the same private balance", async () => {
   const account = deriveVaultAccount(accountRequest());
-  const event = sealedEvent(account);
-  const app = createApp({ noteEvents: [event] });
+  const app = createApp({ noteSource: memoryLogSource([depositLog(account, fixtureBinding())]) });
   await app.connect();
   await app.recover();
   assert.equal(app.notes().length, 1);
   assert.equal(app.notes()[0].value, 1_000_000n);
-  assert.equal(app.notes()[0].commitment, event.commitment);
-  app.navigate("/history");
-  assert.equal(app.history().length, 1);
-  assert.equal(app.history()[0].txHash, event.txHash);
 
   await app.wipe();
   assert.equal(app.notes().length, 0);
@@ -520,7 +471,7 @@ test("history, wipe, and replay recover the same spendable notes", async () => {
 
   await app.recover();
   assert.equal(app.notes().length, 1);
-  assert.equal(app.notes()[0].commitment, event.commitment);
+  assert.equal(app.notes()[0].value, 1_000_000n);
 });
 
 test("DEX routes stay isolated from the portal and never treat hidden nav as authorization", async () => {

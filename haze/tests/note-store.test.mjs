@@ -6,6 +6,7 @@ import { deriveEnvelopePublicKey, sealRecipientNote } from "../sdk/typescript/sr
 import { PRIVATE_TRANSACTION_TOPIC } from "../sdk/typescript/src/fuji-reconciliation.ts";
 import { encryptionKeyHash, noteCommitment, notePublicKey, nullifier } from "../sdk/typescript/src/note.ts";
 import { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource } from "../sdk/typescript/src/note-store.ts";
+import { privateTransactionLog } from "../dev/private-transaction-log.mjs";
 
 const POOL = "0x00beb0a5d709d0f093952fd374dbbf3d0d21d550";
 const FACTS = {
@@ -50,26 +51,9 @@ function ourNote({ value, secret, blinding, outputIndex = 0, withSecret = true }
   return { spendingSecret, blinding: field(blinding), commitment, envelope: sealed.bytes, output: { commitment, envelope: sealed.bytes } };
 }
 
-function bytesArg(hex) {
-  const raw = (hex ?? "0x").replace(/^0x/, "");
-  return word(raw.length / 2) + raw.padEnd(Math.ceil(raw.length / 64) * 64, "0");
-}
-
-/** ABI-encode a PrivateTransaction log the way HazePool emits it. */
-function privateTransaction({ block, logIndex = 0, applicationId = FACTS.applicationId, action = 2, nullifiers = [ZERO, ZERO], outputs = [] }) {
-  const [out0 = {}, out1 = {}] = outputs;
-  const head = [1, 1, 7, nullifiers[0], nullifiers[1], out0.commitment ?? ZERO, out1.commitment ?? ZERO, 0, 0, 0, 0, 0, 0].map(word);
-  const tails = [out0.envelope, out1.envelope, "0x"].map(bytesArg);
-  let offset = 16 * 32;
-  const offsets = tails.map((tail) => { const at = offset; offset += tail.length / 2; return word(at); });
-  return {
-    address: POOL,
-    topics: [PRIVATE_TRANSACTION_TOPIC, applicationId, field(action), field(0xabc)],
-    data: `0x${[...head, ...offsets, ...tails].join("")}`,
-    blockNumber: `0x${block.toString(16)}`,
-    logIndex: `0x${logIndex.toString(16)}`,
-    transactionHash: field(block * 100 + logIndex),
-  };
+/** A PrivateTransaction log from this pool, by default for FACTS.applicationId. */
+function privateTransaction({ applicationId = FACTS.applicationId, ...rest }) {
+  return privateTransactionLog({ pool: POOL, applicationId, ...rest });
 }
 
 const otherDeposit = (block, commitment = field(0x51)) =>

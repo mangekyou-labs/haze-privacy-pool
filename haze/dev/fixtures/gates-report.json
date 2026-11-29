@@ -1,7 +1,7 @@
 {
   "profile": "development",
   "not_for_production": true,
-  "fixtureHash": "0xf454911a26d5159021b7c88a92a5d842011ae15c19403ba6500ce33cf8580f55",
+  "fixtureHash": "0xb49be88f29fee794e52b0ee4f0aeef968f83c444553ed33cdef61c79125fc28e",
   "sc06": "pass-with-approved-deferral",
   "sc07": "pass",
   "sc08": "pass",
