@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useWalletSession } from "../wallet-session-provider";
-import { functionSelector } from "../../../../../sdk/typescript/src/abi.ts";
+import { functionSelector, toHex } from "../../../../../sdk/typescript/src/abi.ts";
 import { type BrowserShieldedAccount } from "../../../../../sdk/typescript/src/browser-crypto.ts";
 import {
   encodeBrowserFujiSpend,
@@ -15,8 +15,6 @@ import {
 } from "../../../../../sdk/typescript/src/browser-fuji-contracts.ts";
 import { executeFujiBrowserTransaction, updateFujiMembershipRoot } from "../../../../../sdk/typescript/src/browser-fuji-flow.ts";
 import {
-  createBrowserOperationVault,
-  createIndexedDbOperationStore,
   type BrowserOperation,
   type BrowserOperationVault,
 } from "../../../../../sdk/typescript/src/browser-operation-vault.ts";
@@ -27,7 +25,7 @@ import { createFujiMembershipStore, type FujiMembershipStore } from "../../../..
 import { reconcileFujiOperation, recoverFujiOperation, type FujiReceipt } from "../../../../../sdk/typescript/src/fuji-reconciliation.ts";
 import { classifyBrowserError, type BrowserErrorCategory } from "../../../../../sdk/typescript/src/fuji-browser-error.ts";
 import { DEFAULT_HAZE_AUDIT_PUBLIC_KEY } from "../../../../../sdk/typescript/src/render-disclosure.ts";
-import { createWalletScanner, keyValueScanStateStore, rpcLogSource } from "../../../../../sdk/typescript/src/wallet-scanner.ts";
+import type { NoteStore, OwnedNote } from "../../../../../sdk/typescript/src/note-store.ts";
 import { buildLiveDepositWitness, buildLiveSwapWitness, buildLiveTransferWitness, buildLiveWithdrawWitness } from "../../../../../dev/operator-circuit-witness.mjs";
 
 const CHAIN_ID = 43113;
@@ -37,6 +35,8 @@ const POOL_VERSION_B002 = `0x${"00".repeat(30)}b001`;
 const POOL_VERSION_B003 = `0x${"00".repeat(30)}b003`;
 const POOL_B002 = "0x00BEB0A5D709d0F093952fD374Dbbf3d0d21d550";
 const POOL_B003 = "0x919b338f189B1e564Af34A26fC002138f308f7dE";
+// Where a full B003 scan would start. B003 notes are not scanned yet.
+const POOL_B003_DEPLOY_BLOCK = 57820829;
 const ROUTER = "0xdb386aeAd1C0b859903702454a7ECDfC306800F6";
 const EMERGENCY_EXIT_CONTRACT = "0x3c40abEEAF252f3F37F59C8D72E7624D466f8ec9";
 const USDC = "0x5425890298aed601595a70AB815c96711a31Bc65";
@@ -54,7 +54,21 @@ function ethereum(): Ethereum { const provider = (globalThis as typeof globalThi
 function words(value: string) { return value.replace(/^0x/, "").match(/.{64}/g) ?? []; }
 function snapshot(app: string, version: string, root: string) { const values = words(app); const start = BigInt(`0x${values[0] ?? "0"}`) === 32n ? 1 : 0; return { membershipRoot: `0x${values[start + 4]}`, membershipVersion: BigInt(`0x${values[start + 5]}`), hazePolicyVersion: BigInt(version), hazeBlocklistRoot: word(root) }; }
 const KIND_ACTION: Partial<Record<BrowserOperation["kind"], number>> = { deposit: 1, transfer: 2, withdrawal: 3, swap: 4 };
-function binding(operation: BrowserOperation, wallet: string, poolAddr = POOL_B002, poolVer = POOL_VERSION_B002) { return { chainId: CHAIN_ID, pool: poolAddr, poolVersion: poolVer, applicationId: APPLICATION_ID, user: wallet, action: typeof operation.transaction.action === "number" ? operation.transaction.action : KIND_ACTION[operation.kind] ?? 3, commitment: operation.kind === "deposit" ? String(operation.note.commitment ?? "") : undefined, nullifier: operation.kind === "withdrawal" ? String(operation.note.nullifier ?? "") : undefined, kind: operation.kind, transactionHash: typeof operation.transaction.hash === "string" && operation.transaction.hash !== "pending" ? operation.transaction.hash : undefined } as const; }
+function binding(operation: BrowserOperation, wallet: string, poolAddr = POOL_B002, poolVer = POOL_VERSION_B002) { return { chainId: CHAIN_ID, pool: poolAddr, poolVersion: poolVer, applicationId: APPLICATION_ID, user: wallet, action: typeof operation.transaction.action === "number" ? operation.transaction.action : KIND_ACTION[operation.kind] ?? 3, commitment: operation.kind === "deposit" ? String(operation.transaction.commitment ?? "") : undefined, nullifier: operation.kind === "withdrawal" ? String(operation.transaction.nullifier ?? "") : undefined, kind: operation.kind, transactionHash: typeof operation.transaction.hash === "string" && operation.transaction.hash !== "pending" ? operation.transaction.hash : undefined } as const; }
+
+// Operations still in these states were never broadcast, so their reserved notes can be spent again.
+const UNBROADCAST_STATES = new Set<BrowserOperation["state"]>(["proving", "ready_to_submit", "failed"]);
+
+/** Reserve one note covering `value` for `operationId`, in the shape the witness builders expect. */
+async function takeOneNote(store: NoteStore, value: number, operationId: string, x25519: string) {
+  const notes: OwnedNote[] = await store.take(BigInt(value), operationId);
+  if (notes.length !== 1) {
+    await store.release(operationId);
+    throw new Error("NOTE_SPLIT_UNSUPPORTED");
+  }
+  const [note] = notes;
+  return { value: Number(note.value), secret: note.spendingSecret, blinding: note.blinding, leafIndex: note.leafIndex, x25519 };
+}
 
 export function FujiBrowserClient({ route }: { route: string }) {
   const {
@@ -65,6 +79,9 @@ export function FujiBrowserClient({ route }: { route: string }) {
     disconnect: sessionDisconnect,
     vaultRef,
     accountRef,
+    noteStoreRef,
+    shieldedBalance,
+    syncNotes,
   } = useWalletSession();
   const [mount, setMount] = useState<HTMLElement | null>(null);
   const [transactionStatus, setTransactionStatus] = useState("idle");
@@ -110,85 +127,37 @@ export function FujiBrowserClient({ route }: { route: string }) {
     await rpc("eth_call", [{ to: POLICY_REGISTRY, data: functionSelector("activeRoot()") }, "latest"]) as string,
   ), [rpc]);
 
-  const scanStore = useRef<ReturnType<typeof createIndexedDbOperationStore> | undefined>(undefined);
-  const scanner = useCallback((poolAddress = POOL_B002, poolVersion = POOL_VERSION_B002) => {
-    scanStore.current ??= createIndexedDbOperationStore({ databaseName: "haze-fuji-scan-v1" });
-    const key = `scan:${CHAIN_ID}:${poolAddress.toLowerCase()}:${(wallet ?? "").toLowerCase()}`;
-    return createWalletScanner({
-      chainId: CHAIN_ID,
-      pool: poolAddress,
-      poolVersion,
-      applicationId: APPLICATION_ID,
-      source: rpcLogSource(rpc, poolAddress),
-      store: keyValueScanStateStore(scanStore.current, key),
-    });
-  }, [rpc, wallet]);
-
-  // Leaves only: without the scan key the scanner does not move its cursor, so no note is skipped.
-  const treeLeaves = useCallback(async (poolAddress = POOL_B002) => (await scanner(poolAddress).scan()).state.leaves, [scanner]);
-
   const loadVaultNotes = useCallback(async (active: BrowserOperationVault) => {
     const list = await active.list();
     setVaultNotes(list);
     lastWithdrawal.current = list.findLast((item) => item.kind === "withdrawal" && item.state === "confirmed");
   }, []);
 
-  const recover = useCallback(async (active: BrowserOperationVault, address: string, account?: BrowserShieldedAccount) => {
+  const recover = useCallback(async (active: BrowserOperationVault, address: string) => {
     setTransactionStatus("recovering");
     const operations = await active.list();
     for (const operation of operations.filter((item) => item.state === "submitted")) {
       const result = await recoverFujiOperation({ ...binding(operation, address), rpc });
       if (result.confirmed) {
         const confirmed = await active.transition(operation.id, "confirmed", { recovered: true });
-        if (operation.kind === "withdrawal") {
-          if (typeof confirmed.note.depositOperationId === "string") await active.consumeConfirmedNote(confirmed.note.depositOperationId);
-          lastWithdrawal.current = confirmed;
-        }
+        if (operation.kind === "withdrawal") lastWithdrawal.current = confirmed;
       }
     }
 
-    // Inbound note discovery: one pass over pool logs from the stored cursor.
+    // Inbound and change notes: the scan adds them to the Note store and marks spent ones.
     let scanProblem = "";
-    if (account) {
-      try {
-        const scan = await scanner(POOL_B002, POOL_VERSION_B002).scan(account.x25519Secret);
-        for (const found of scan.notes) {
-          const noteId = `recovered_${found.commitment.slice(0, 10)}`;
-          if (await active.get(noteId)) continue;
-          await active.create({
-            id: noteId,
-            kind: "deposit",
-            note: {
-              value: Number(found.value),
-              secret: found.spendingSecret,
-              blinding: found.blinding,
-              x25519: account.x25519PublicKey,
-              npk: found.notePublicKey,
-              enc: found.encryptionKeyHash,
-              commitment: found.commitment,
-              nullifier: found.nullifier,
-              leafIndex: found.leafIndex,
-              spendable: true,
-            },
-            transaction: { actionReference: noteId, commitment: found.commitment, nullifier: found.nullifier, transactionHash: found.transactionHash },
-          });
-          await active.transition(noteId, "confirmed", { recoveredInbound: true });
-        }
-        const spent = new Set(scan.state.spentNullifiers);
-        for (const operation of await active.list()) {
-          const own = typeof operation.note.nullifier === "string" ? operation.note.nullifier.toLowerCase() : "";
-          if (operation.state === "confirmed" && operation.note.spendable !== false && spent.has(own)) await active.consumeConfirmedNote(operation.id);
-        }
-        if (scan.rejected.length > 0) scanProblem = ` ${scan.rejected.length} note(s) addressed to you could not be used (${[...new Set(scan.rejected.map((item) => item.reason))].join(", ")}).`;
-      } catch (error) {
-        scanProblem = ` Note scan failed: ${error instanceof Error ? error.message : "UNKNOWN"}.`;
-      }
+    try {
+      await syncNotes();
+      const rejected = noteStoreRef.current?.rejected() ?? [];
+      if (rejected.length > 0) scanProblem = ` ${rejected.length} note(s) addressed to you could not be used (${[...new Set(rejected.map((item) => item.reason))].join(", ")}).`;
+    } catch (error) {
+      scanProblem = ` Note scan failed: ${error instanceof Error ? error.message : "UNKNOWN"}.`;
     }
 
     await loadVaultNotes(active);
     setTransactionStatus("ready");
     setMessage(`Vault recovered.${scanProblem}`);
-  }, [loadVaultNotes, rpc, scanner]);
+  }, [loadVaultNotes, noteStoreRef, rpc, syncNotes]);
 
   // Synchronize vault and shielded account from WalletSessionProvider
   useEffect(() => {
@@ -219,7 +188,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
       await sessionConnect();
       if (vaultRef?.current && wallet) {
         await loadVaultNotes(vaultRef.current);
-        await recover(vaultRef.current, wallet, accountRef?.current);
+        await recover(vaultRef.current, wallet);
       }
       setTransactionStatus("ready");
 
@@ -243,7 +212,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
       setErrorMessage(classified.message);
       setMessage(classified.message);
     }
-  }, [recover, route, wallet, sessionConnect, vaultRef, accountRef, loadVaultNotes]);
+  }, [recover, route, wallet, sessionConnect, vaultRef, loadVaultNotes]);
 
   const prover = useCallback(() => {
     worker.current ??= new Worker(new URL("../../../../../sdk/typescript/src/prover-worker.ts", import.meta.url), { type: "module" });
@@ -256,16 +225,19 @@ export function FujiBrowserClient({ route }: { route: string }) {
 
   // Standard Shield / Withdraw / Swap / Send workflow
   const executeSpendWorkflow = useCallback(async () => {
-    if (!vault.current || !wallet) return connect();
+    if (!vault.current || !noteStoreRef.current || !shieldedAccount.current || !wallet) return connect();
+    const noteStore = noteStoreRef.current;
+    const secrets = generateBrowserSecrets();
+    const operationId = toHex(secrets.actionReference);
     try {
       setErrorCategory(null);
       setErrorMessage("");
       if (!/^(?:0x)?[0-9a-f]{64}$/i.test(AUDIT_KEY)) throw new Error("AUDIT_PUBLIC_KEY_MISSING");
       setTransactionStatus("building_witness");
       const activeVault = vault.current;
-      const leaves = await treeLeaves();
+      await syncNotes();
+      const leaves = noteStore.leaves();
       const current = await readSnapshot();
-      const secrets = generateBrowserSecrets();
       const storedMembers = (await membershipStore.current?.list()) ?? [];
 
       const isWithdrawal = route === "withdraw";
@@ -292,8 +264,9 @@ export function FujiBrowserClient({ route }: { route: string }) {
         quote = await quoteRes.json();
       }
 
-      const deposit = (await activeVault.list()).findLast((item) => item.kind === "deposit" && item.state === "confirmed" && item.note.spendable !== false);
-      if ((isWithdrawal || isSend) && !deposit) throw new Error("DEPOSIT_NOTE_REQUIRED");
+      const inputNote = isWithdrawal || isSend
+        ? await takeOneNote(noteStore, spendAmount, operationId, shieldedAccount.current.x25519PublicKey)
+        : undefined;
 
       const common = {
         pool: POOL_B002,
@@ -316,7 +289,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
         sealed = buildSealedBrowserTransferWitness({
           buildWitness: buildLiveTransferWitness,
           witnessInput: sendWitnessInput,
-          note: deposit!.note,
+          note: inputNote!,
           sendAmount: spendAmount,
           recipientAddress: recipientHazeAddress,
           chainId: CHAIN_ID,
@@ -347,7 +320,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           sealed = buildSealedBrowserTransferWitness({
             buildWitness: buildLiveTransferWitness,
             witnessInput: { ...sendWitnessInput, applicationPolicyVersion: Number(after.membershipVersion) },
-            note: deposit!.note,
+            note: inputNote!,
             sendAmount: spendAmount,
             recipientAddress: recipientHazeAddress,
             chainId: CHAIN_ID,
@@ -413,7 +386,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
         }
       } else {
         const witnessInput = isWithdrawal
-          ? { ...common, note: deposit!.note, publicRecipient: wallet, treeLeaves: leaves, membershipLeaves: storedMembers }
+          ? { ...common, note: inputNote, publicRecipient: wallet, treeLeaves: leaves, membershipLeaves: storedMembers }
           : { ...common, leafIndex: leaves.length, membershipLeaves: storedMembers };
 
         const factory = isWithdrawal ? buildLiveWithdrawWitness : buildLiveDepositWitness;
@@ -458,18 +431,11 @@ export function FujiBrowserClient({ route }: { route: string }) {
         }
       }
 
-      const operationId = sealed.witness.actionReference;
-      const noteToPersist = isSend
-        ? (sealed.witness.note ? { ...sealed.witness.note, spendable: true, depositOperationId: deposit?.id } : { spendable: false, depositOperationId: deposit?.id })
-        : isWithdrawal
-          ? { ...sealed.witness.note, spendable: false, depositOperationId: deposit?.id }
-          : { ...sealed.witness.note, spendable: true };
-
+      if (sealed.witness.actionReference.toLowerCase() !== operationId) throw new Error("ACTION_REFERENCE_MISMATCH");
       const actionId: 1 | 2 | 3 | 4 = isWithdrawal ? 3 : isSend ? 2 : isSwap ? 4 : 1;
       const operation = await activeVault.create({
         id: operationId,
         kind: isWithdrawal ? "withdrawal" : isSend ? "transfer" : "deposit",
-        note: noteToPersist,
         transaction: {
           action: actionId,
           actionReference: sealed.witness.actionReference,
@@ -544,9 +510,8 @@ export function FujiBrowserClient({ route }: { route: string }) {
 
       if (!result.confirmed) throw new Error("FUJI_EVENT_NOT_CONFIRMED");
       await activeVault.transition(operationId, "confirmed", { hash: result.transactionHash });
-      if (isWithdrawal || isSend) {
-        await activeVault.consumeConfirmedNote(deposit!.id);
-      }
+      // The scan picks up change and deposit notes and ends this operation's reservation.
+      await syncNotes().catch((error: unknown) => console.error("Note scan failed:", error));
 
       // Add output member leaves to membership store
       if (sealed.witness.note?.npk && sealed.witness.note?.enc) {
@@ -565,13 +530,15 @@ export function FujiBrowserClient({ route }: { route: string }) {
       setLastReceipt({ amount: formatAmount(userAmount || "1"), hash: result.transactionHash });
     } catch (error: unknown) {
       console.error("Fuji workflow error:", error);
+      const operation = await vault.current?.get(operationId).catch(() => undefined);
+      if (!operation || UNBROADCAST_STATES.has(operation.state)) await noteStore.release(operationId).catch(() => undefined);
       setTransactionStatus("error");
       const classified = classifyBrowserError(error, transactionStatus);
       setErrorCategory(classified.category);
       setErrorMessage(classified.message);
       setMessage(classified.message);
     }
-  }, [connect, loadVaultNotes, prover, readSnapshot, receipt, recipientHazeAddress, route, rpc, treeLeaves, userAmount, wallet, transactionStatus]);
+  }, [connect, loadVaultNotes, noteStoreRef, prover, readSnapshot, receipt, recipientHazeAddress, route, rpc, syncNotes, userAmount, wallet, transactionStatus]);
 
   // Wipe IndexedDB vault with strict typed confirmation
   const wipeVault = useCallback(async () => {
@@ -583,12 +550,13 @@ export function FujiBrowserClient({ route }: { route: string }) {
     }
     try {
       await vault.current.wipe("WIPE");
+      await noteStoreRef.current?.wipe();
       setVaultNotes([]);
       setMessage("Local vault wiped successfully.");
     } catch {
       setMessage("Failed to wipe local vault.");
     }
-  }, []);
+  }, [noteStoreRef]);
 
   // Emergency exit: request with CSPRNG salt
   const requestEmergency = useCallback(async () => {
@@ -649,20 +617,22 @@ export function FujiBrowserClient({ route }: { route: string }) {
 
   // Migration from B002 to B003
   const migratePool = useCallback(async () => {
-    if (!wallet || !vault.current) return connect();
+    if (!wallet || !vault.current || !noteStoreRef.current || !shieldedAccount.current) return connect();
+    const noteStore = noteStoreRef.current;
+    const secrets = generateBrowserSecrets();
+    const withdrawId = toHex(secrets.actionReference);
+    let withdrawSent = false;
     try {
       setErrorCategory(null);
       setErrorMessage("");
       setMigrationStatus("1/2 Public withdrawal from B002...");
       setTransactionStatus("migrating_withdrawing");
 
-      const activeVault = vault.current;
-      const deposit = (await activeVault.list()).findLast((item) => item.kind === "deposit" && item.state === "confirmed" && item.note.spendable !== false);
-      if (!deposit) throw new Error("NO_NOTE_TO_MIGRATE");
-
-      const leaves = await treeLeaves(POOL_B002);
+      await syncNotes();
+      if (noteStore.balance() === 0n) throw new Error("NO_NOTE_TO_MIGRATE");
+      const note = await takeOneNote(noteStore, DEFAULT_AMOUNT, withdrawId, shieldedAccount.current.x25519PublicKey);
+      const leaves = noteStore.leaves();
       const current = await readSnapshot();
-      const secrets = generateBrowserSecrets();
 
       const withdrawWitness = buildSealedBrowserWitness({
         buildWitness: buildLiveWithdrawWitness,
@@ -675,7 +645,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           applicationPolicyVersion: Number(current.membershipVersion),
           hazePolicyVersion: Number(current.hazePolicyVersion),
           publicRecipient: wallet,
-          note: deposit.note,
+          note,
           treeLeaves: leaves,
         },
         chainId: CHAIN_ID,
@@ -709,8 +679,9 @@ export function FujiBrowserClient({ route }: { route: string }) {
       const withdrawTx = encodeBrowserFujiSpend({ plan: withdrawPlan, signature: withdrawSig });
 
       const wHash = await rpc("eth_sendTransaction", [{ from: wallet, ...withdrawTx }]) as string;
+      withdrawSent = true;
       await receipt(wHash);
-      await activeVault.consumeConfirmedNote(deposit.id);
+      await syncNotes().catch((error: unknown) => console.error("Note scan failed:", error));
 
       setMigrationStatus("2/2 Public shield into B003...");
       setTransactionStatus("migrating_shielding");
@@ -767,13 +738,12 @@ export function FujiBrowserClient({ route }: { route: string }) {
       setErrorMessage(classified.message);
       setMessage(classified.message);
       setMigrationStatus(classified.message);
+      if (!withdrawSent) await noteStore.release(withdrawId).catch(() => undefined);
     }
-  }, [connect, prover, readSnapshot, receipt, rpc, treeLeaves, wallet]);
+  }, [connect, noteStoreRef, prover, readSnapshot, receipt, rpc, syncNotes, wallet]);
 
-  const spendableNote = vaultNotes.find(
-    (item) => item.kind === "deposit" && item.state === "confirmed" && item.note.spendable !== false,
-  );
-  const canSend = Boolean(wallet) && Boolean(spendableNote) && recipientHazeAddress.trim().length > 0;
+  const hasPrivateBalance = shieldedBalance > 0n;
+  const canSend = Boolean(wallet) && hasPrivateBalance && recipientHazeAddress.trim().length > 0;
   const amount = userAmount.trim() === "" ? "—" : userAmount;
   const actionLabel = `${route.charAt(0).toUpperCase()}${route.slice(1)} ${amount} USDC`;
   const proving = transactionStatus === "proving";
@@ -819,7 +789,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
                   <span className="haze-figure">{myHazeAddress.slice(0, 18)}…</span>
                 </div>
               ) : null}
-              {!spendableNote ? (
+              {!hasPrivateBalance ? (
                 <p className="haze-muted haze-empty-note">Shield USDC to create a private balance. <a href="/shield">Shield USDC</a></p>
               ) : null}
               <label className="haze-field">Recipient haze1
@@ -914,7 +884,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           )}
           <div className="haze-actions">
             <button className="haze-button haze-button-secondary" type="button" onClick={wipeVault}>Wipe local vault</button>
-            <button className="haze-button" type="button" onClick={() => wallet && vault.current && recover(vault.current, wallet, shieldedAccount.current)}>Recover from wallet message</button>
+            <button className="haze-button" type="button" onClick={() => wallet && vault.current && recover(vault.current, wallet)}>Recover from wallet message</button>
           </div>
         </div>
       ) : null}

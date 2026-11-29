@@ -28,14 +28,32 @@ import { notePublicKey } from "../../../../sdk/typescript/src/note.ts";
 import {
   createBrowserOperationVault,
   createIndexedDbOperationStore,
+  deriveBrowserVaultKey,
   type BrowserOperationVault,
 } from "../../../../sdk/typescript/src/browser-operation-vault.ts";
+import { createNoteStore, rpcLogSource, type NoteStore } from "../../../../sdk/typescript/src/note-store.ts";
+import fujiDeployment from "../../../../deployments/fuji-v1.live.json";
 
 const CHAIN_ID = 43113;
 const CHAIN_HEX = "0xa869";
 const APPLICATION_ID = `0x${"00".repeat(30)}0a11`;
 const POOL_B002 = "0x00BEB0A5D709d0F093952fD374Dbbf3d0d21d550";
 const POOL_VERSION_B002 = `0x${"00".repeat(30)}b001`;
+// Scan checkpoints from before the Note store. They held guessed leaf indexes, so they are dropped.
+const LEGACY_SCAN_DATABASE = "haze-fuji-scan-v1";
+// Operations in these states were never broadcast and no page is still working on them.
+const ABANDONED_STATES = new Set(["proving", "ready_to_submit", "failed"]);
+
+function deleteLegacyScanDatabase(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === "undefined") return resolve();
+    const request = indexedDB.deleteDatabase(LEGACY_SCAN_DATABASE);
+    request.onsuccess = () => resolve();
+    request.onerror = () => resolve();
+    request.onblocked = () => resolve();
+  });
+}
+
 export type EthereumProvider = {
   request(input: { method: string; params?: unknown[] }): Promise<unknown>;
   on?(event: string, listener: (...args: unknown[]) => void): void;
@@ -69,6 +87,11 @@ export type WalletSessionState = {
   activeProvider: EthereumProvider | null;
   vaultRef: MutableRefObject<BrowserOperationVault | undefined>;
   accountRef: MutableRefObject<BrowserShieldedAccount | undefined>;
+  noteStoreRef: MutableRefObject<NoteStore | undefined>;
+  /** Spendable private balance in USDC base units, as of the last scan or reservation change. */
+  shieldedBalance: bigint;
+  /** Scan for new notes, then refresh `shieldedBalance`. Rejects if the scan fails. */
+  syncNotes(): Promise<void>;
   connect(provider?: EthereumProvider, rdns?: string): Promise<void>;
   disconnect(): Promise<void>;
   openConnectModal(): void;
@@ -107,6 +130,9 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
 
   const account = useRef<BrowserShieldedAccount | undefined>(undefined);
   const vault = useRef<BrowserOperationVault | undefined>(undefined);
+  const noteStore = useRef<NoteStore | undefined>(undefined);
+  const openedFor = useRef("");
+  const [shieldedBalance, setShieldedBalance] = useState(0n);
 
   // Monitor DOM for #haze-session-root and replace SSR fallback cleanly
   useEffect(() => {
@@ -148,15 +174,54 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const openVault = useCallback(async (unlockSignature: string, wallet: string) => {
-    const active = await createBrowserOperationVault({
-      database: createIndexedDbOperationStore(),
-      signature: unlockSignature,
-      binding: { chainId: CHAIN_ID, applicationId: APPLICATION_ID, pool: POOL_B002, wallet },
-    });
-    vault.current = active;
-    return active;
+  const syncNotes = useCallback(async () => {
+    const store = noteStore.current;
+    if (!store) return;
+    try {
+      await store.sync();
+    } finally {
+      if (noteStore.current === store) setShieldedBalance(store.balance());
+    }
   }, []);
+
+  const openVault = useCallback(async (
+    unlockSignature: string,
+    wallet: string,
+    selected: BrowserShieldedAccount,
+    provider: EthereumProvider,
+  ) => {
+    // The resume effect re-runs when providers change. Reopening mid-operation would release its reservation.
+    if (vault.current && noteStore.current && openedFor.current === wallet.toLowerCase()) return vault.current;
+    const database = createIndexedDbOperationStore();
+    const binding = { chainId: CHAIN_ID, applicationId: APPLICATION_ID, pool: POOL_B002, wallet };
+    const active = await createBrowserOperationVault({ database, signature: unlockSignature, binding });
+    const store = await createNoteStore({
+      facts: {
+        chainId: CHAIN_ID,
+        pool: POOL_B002,
+        poolVersion: POOL_VERSION_B002,
+        applicationId: APPLICATION_ID,
+        deployBlock: fujiDeployment.poolDeployBlock,
+      },
+      account: wallet,
+      source: rpcLogSource((method, params) => provider.request({ method, params }), POOL_B002),
+      storage: database,
+      key: await deriveBrowserVaultKey(unlockSignature, binding),
+      ikm: selected.x25519Secret,
+    });
+    await deleteLegacyScanDatabase();
+    // Broadcast operations keep their reservation until a scan sees the note spent.
+    for (const id of store.reservedOperations()) {
+      const operation = await active.get(id);
+      if (!operation || ABANDONED_STATES.has(operation.state)) await store.release(id);
+    }
+    vault.current = active;
+    noteStore.current = store;
+    openedFor.current = wallet.toLowerCase();
+    setShieldedBalance(store.balance());
+    syncNotes().catch((error: unknown) => console.error("[WALLET] Note scan failed:", error));
+    return active;
+  }, [syncNotes]);
 
   const persistSession = useCallback(
     (wallet: string, keyDerivationSignature: string, vaultUnlockSignature: string, providerRdns?: string) => {
@@ -193,7 +258,7 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
         const selected = accountFromSignature(persisted.keyDerivationSignature, resume.address);
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
-        await openVault(persisted.vaultUnlockSignature, resume.address);
+        await openVault(persisted.vaultUnlockSignature, resume.address, selected, provider);
         if (cancelled) return;
         setAddress(resume.address);
         setActiveProvider(provider);
@@ -277,7 +342,7 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
           params: [`Unlock Haze Fuji recovery vault\n${APPLICATION_ID}\n${POOL_B002}`, wallet],
         })) as string;
         console.log("[WALLET] Vault unlock signed. Opening browser vault...");
-        await openVault(unlockSig, wallet);
+        await openVault(unlockSig, wallet, selected, provider);
         console.log("[WALLET] Vault opened successfully.");
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
@@ -304,7 +369,10 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
   const disconnect = useCallback(async () => {
     clearPersistedWalletSession(window.sessionStorage);
     vault.current = undefined;
+    noteStore.current = undefined;
+    openedFor.current = "";
     account.current = undefined;
+    setShieldedBalance(0n);
     setAddress("");
     setMyHazeAddress("");
     setError("");
@@ -355,18 +423,13 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
   // Sync session state with DOM elements if present
   useEffect(() => {
     const chips = document.querySelectorAll("[data-shielded-balance]");
-    if (chips.length > 0 && vault.current) {
-      vault.current.list().then((notes) => {
-        const sum = notes
-          .filter((n) => n.kind === "deposit" && n.state === "confirmed")
-          .reduce((acc, n) => acc + Number(n.note.value ?? 0), 0);
-        const formatted = (sum / 1_000_000).toFixed(2);
-        chips.forEach((c) => {
-          c.textContent = `${formatted} USDC`;
-        });
+    if (chips.length > 0 && noteStore.current) {
+      const formatted = (Number(shieldedBalance) / 1_000_000).toFixed(2);
+      chips.forEach((c) => {
+        c.textContent = `${formatted} USDC`;
       });
     }
-  }, [address, status]);
+  }, [address, status, shieldedBalance]);
 
   const value = useMemo(
     () => ({
@@ -377,12 +440,15 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
       activeProvider,
       vaultRef: vault,
       accountRef: account,
+      noteStoreRef: noteStore,
+      shieldedBalance,
+      syncNotes,
       connect,
       disconnect,
       openConnectModal,
       closeConnectModal,
     }),
-    [address, myHazeAddress, status, error, activeProvider, connect, disconnect, openConnectModal, closeConnectModal],
+    [address, myHazeAddress, status, error, activeProvider, shieldedBalance, syncNotes, connect, disconnect, openConnectModal, closeConnectModal],
   );
 
   const sessionControl = (

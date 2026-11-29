@@ -59,7 +59,6 @@ export type BrowserOperation = {
   id: string;
   kind: BrowserOperationKind;
   state: BrowserOperationState;
-  note: Record<string, unknown>;
   transaction: BrowserTransactionMetadata;
 };
 
@@ -175,6 +174,12 @@ export async function createBrowserOperationVault(options: {
     await options.database.put(storageKey, await seal(key, storageKey, operations));
   }
 
+  // Older vaults stored note secrets on each operation. The Note store owns notes now.
+  if (operations.some((operation) => "note" in operation)) {
+    operations = operations.map(({ note: _note, ...operation }: BrowserOperation & { note?: unknown }) => operation);
+    await persist();
+  }
+
   async function get(id: string): Promise<BrowserOperation | undefined> {
     const operation = operations.find((candidate) => candidate.id === id);
     return operation ? structuredClone(operation) : undefined;
@@ -223,13 +228,6 @@ export async function createBrowserOperationVault(options: {
       await persist();
       return structuredClone(operation);
     },
-    async consumeConfirmedNote(id: string): Promise<BrowserOperation> {
-      const operation = operations.find((candidate) => candidate.id === id);
-      if (!operation || operation.state !== "confirmed") throw new Error("INVALID_STATE");
-      operation.note = { ...operation.note, spendable: false };
-      await persist();
-      return structuredClone(operation);
-    },
     async delete(id: string): Promise<boolean> {
       const initialLength = operations.length;
       operations = operations.filter((candidate) => candidate.id !== id);
@@ -257,7 +255,6 @@ export type BrowserOperationVault = {
   transition(id: string, state: BrowserOperationState, transaction?: Record<string, unknown>): Promise<BrowserOperation>;
   markSubmittedBeforeBroadcast<T>(id: string, transaction: Record<string, unknown>, broadcast: () => Promise<T>): Promise<T>;
   recordSubmittedHash(id: string, hash: string): Promise<BrowserOperation>;
-  consumeConfirmedNote(id: string): Promise<BrowserOperation>;
   delete(id: string): Promise<boolean>;
   wipe(confirmation: string): Promise<void>;
 };
