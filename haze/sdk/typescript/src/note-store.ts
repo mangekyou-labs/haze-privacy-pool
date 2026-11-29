@@ -23,6 +23,8 @@ export type OwnedNote = {
   commitment: string;
   nullifier: string;
   transactionHash?: string;
+  /** The pool action that created the note (1 shield, 2 send, 4 swap). Absent on notes stored before it was recorded. */
+  action?: number;
 };
 
 /** A note addressed to the account that cannot be trusted. Reported, never counted. */
@@ -40,6 +42,8 @@ export type NoteStore = {
   sync(): Promise<void>;
   /** Total value of owned notes that are neither spent nor reserved. */
   balance(): bigint;
+  /** Owned notes that are neither spent nor reserved. */
+  spendableNotes(): OwnedNote[];
   /**
    * Reserve up to two spendable notes worth at least `value` for `operationId` and return them.
    * Throws `INSUFFICIENT_BALANCE` when no such pair exists; nothing is reserved then.
@@ -134,7 +138,7 @@ function scanLogs(facts: PoolFacts, ikm: Bytes, logs: FujiLog[], state: ScanStat
       if (!output.envelope || output.envelope === "0x") return;
       const opened = openOutput(facts, ikm, { leafIndex, outputIndex, commitment: output.commitment, envelope: output.envelope });
       if (typeof opened === "string") rejected.push({ leafIndex, outputIndex, reason: opened, transactionHash: log.transactionHash });
-      else if (opened) found.push({ ...opened, transactionHash: log.transactionHash });
+      else if (opened) found.push({ ...opened, transactionHash: log.transactionHash, action: event.action });
     });
   }
   return { state: { nextBlock: Math.max(state.nextBlock, toBlock + 1), leaves, spentNullifiers: [...spent] }, found, rejected };
@@ -264,6 +268,9 @@ export async function createNoteStore(input: {
     balance() {
       return spendable().reduce((sum, note) => sum + note.value, 0n);
     },
+    spendableNotes() {
+      return structuredClone(spendable());
+    },
     async take(value, operationId) {
       const chosen = pick(spendable(), value);
       if (!chosen) throw new Error("INSUFFICIENT_BALANCE");
@@ -318,6 +325,24 @@ export function rpcLogSource(rpc: FujiRpc, pool: string, maxRange = 2048): PoolL
         all.push(...(logs as FujiLog[]));
       }
       return all;
+    },
+  };
+}
+
+/**
+ * Adapter: PoolLogSource over a reader that returns the pool's whole log history at once, such
+ * as a server route that caches it. `headBlock` loads the history and reports its latest block;
+ * `logs` filters that copy. A sync with no new logs scans nothing.
+ */
+export function snapshotLogSource(readAll: () => Promise<FujiLog[]>): PoolLogSource {
+  let snapshot: FujiLog[] = [];
+  return {
+    async headBlock() {
+      snapshot = await readAll();
+      return Math.max(0, ...snapshot.map((log) => quantity(log.blockNumber)));
+    },
+    async logs(fromBlock, toBlock) {
+      return snapshot.filter((log) => quantity(log.blockNumber) >= fromBlock && quantity(log.blockNumber) <= toBlock);
     },
   };
 }

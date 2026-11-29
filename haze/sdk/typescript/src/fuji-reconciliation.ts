@@ -37,16 +37,171 @@ export type FinalityProvenance = {
 
 import type { BrowserOperationKind } from "./browser-operation-vault.ts";
 
-type FujiOperationBinding = {
+export type FujiAction = 1 | 2 | 3 | 4;
+
+export const FUJI_ACTIONS = {
+  SHIELD: 1 as FujiAction,
+  SEND: 2 as FujiAction,
+  WITHDRAW: 3 as FujiAction,
+  SWAP: 4 as FujiAction,
+} as const;
+
+export function fujiActionToKind(action: FujiAction): BrowserOperationKind {
+  switch (action) {
+    case 1:
+      return "deposit";
+    case 2:
+      return "private_send";
+    case 3:
+      return "withdrawal";
+    case 4:
+      return "swap";
+  }
+}
+
+export function kindToFujiAction(kind: BrowserOperationKind): FujiAction {
+  switch (kind) {
+    case "deposit":
+      return 1;
+    case "private_send":
+    case "transfer":
+      return 2;
+    case "withdrawal":
+      return 3;
+    case "swap":
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+export type DecodedPrivateTransaction = {
+  pool: string;
+  applicationId: string;
+  action: number;
+  user: string;
+  applicationPolicyVersion: bigint;
+  hazePolicyVersion: bigint;
+  noteTreeRoot: string;
+  inputNullifier0: string;
+  inputNullifier1: string;
+  outputCommitment0: string;
+  outputCommitment1: string;
+  publicAmount: bigint;
+  publicRecipient: string;
+  auditDataCommitment: string;
+  auditCiphertextHash: string;
+  recipientCiphertext0?: string;
+  recipientCiphertext1?: string;
+};
+
+export type FujiTransactionEvidence = {
+  action: FujiAction;
+  wallet: string;
+  deploymentId?: string;
+  sourceSha?: string;
+  candidateGitSha?: string;
+  phase: "preflight" | "broadcast" | "mined" | "event_validated" | "finalized" | "failed";
+  transactionHash: string;
+  receipt?: FujiReceipt;
+  decodedEvent?: DecodedPrivateTransaction;
+  assetTransfers?: {
+    token: string;
+    from: string;
+    to: string;
+    amount: string;
+  }[];
+  blockNumber?: number;
+  blockHash?: string;
+  confirmationCount: number;
+  screenshots?: string[];
+  cliSession?: string;
+  failureReason?: string;
+  verifiedAtBlock?: number;
+  canonicalBlockHash?: string;
+};
+
+export type FujiAttemptRecord = {
+  id: string;
+  timestamp: number;
+  action: FujiAction;
+  wallet: string;
+  expectedPool: string;
+  expectedApplicationId: string;
+  phase: "preflight" | "broadcast" | "mined" | "event_validated" | "finalized" | "failed";
+  transactionHash?: string;
+  receiptStatus?: number;
+  blockNumber?: number;
+  confirmations?: number;
+  error?: string;
+  failureStage?: string;
+};
+
+export type FujiMvpAcceptanceManifestV2 = {
+  schema: "haze-fuji-mvp-acceptance-v2";
+  runId: string;
+  timestamp: string;
+  origin: string;
+  chainId: number;
+  pool: string;
+  poolVersion: string;
+  applicationId: string;
+  status: "PASS" | "FAIL";
+  candidateGitSha: string;
+  vercelDeploymentId?: string;
+  deployment?: {
+    sourceSha: string;
+    clean: boolean;
+    ready: boolean;
+    sourceShaVerified: boolean;
+  };
+  namedCliSession: string;
+  tools: {
+    dappwright: boolean;
+    playwrightCli: boolean;
+  };
+  accounts: {
+    accountA: { address: string; hazeAddress?: string };
+    accountB: { address: string; hazeAddress?: string };
+  };
+  operations: {
+    shield?: FujiTransactionEvidence;
+    send?: FujiTransactionEvidence;
+    withdraw?: FujiTransactionEvidence;
+    swap?: FujiTransactionEvidence;
+  };
+  attempts: FujiAttemptRecord[];
+  auditorCase?: {
+    caseId: string;
+    withdrawalHash: string;
+    disclosedActionReference: string;
+    verifiedJws: boolean;
+    exportHash: string;
+  };
+  faucet?: {
+    enabled: boolean;
+    mintHash?: string;
+    venueLiquidityUsdc?: string;
+  };
+  historyReconciliation?: {
+    recoveredOnReload: boolean;
+    spendableNoteCount: number;
+  };
+  screenshots: Record<string, string>;
+};
+
+export type FujiOperationBinding = {
   chainId: number;
   pool: string;
   poolVersion: string;
   applicationId: string;
   user: string;
-  action: number;
+  action: FujiAction | number;
   commitment?: string;
   nullifier?: string;
-  kind: BrowserOperationKind;
+  kind?: BrowserOperationKind;
+  destination?: string;
+  transactionHash?: string;
 };
 
 function normalizedWord(value: string): string {
@@ -71,7 +226,7 @@ function dynamicBytes(data: string, wordIndex: number): string | undefined {
   return `0x${hex.slice(start + 64, start + 64 + length).toLowerCase()}`;
 }
 
-export function decodePrivateTransaction(log: FujiLog) {
+export function decodePrivateTransaction(log: FujiLog): DecodedPrivateTransaction | undefined {
   if (log.topics.length < 4 || log.topics[0].toLowerCase() !== PRIVATE_TRANSACTION_TOPIC) return undefined;
   const words = dataWords(log.data);
   if (words.length < 13) return undefined;
@@ -96,7 +251,7 @@ export function decodePrivateTransaction(log: FujiLog) {
   };
 }
 
-function matches(event: ReturnType<typeof decodePrivateTransaction>, binding: FujiOperationBinding): boolean {
+function matches(event: DecodedPrivateTransaction | undefined, binding: FujiOperationBinding): boolean {
   if (!event) return false;
   if (event.pool !== binding.pool.toLowerCase()
     || event.applicationId !== normalizedWord(binding.applicationId)
@@ -115,18 +270,19 @@ export function reconcileFujiOperation(input: FujiOperationBinding & {
   canonicalBlockHash?: string;
   refetchedReceipt?: FujiReceipt;
 }) {
+  const action = typeof input.action === "number" ? input.action : (input.kind === "withdrawal" ? 3 : (input.kind === "private_send" || input.kind === "transfer" ? 2 : (input.kind === "swap" ? 4 : 1)));
+  const isSpendSpendableBeforeConfirm = action === 2 || action === 3 || input.kind === "withdrawal" || input.kind === "private_send" || input.kind === "transfer";
   const base = {
-    noteSpendable: input.kind === "withdrawal",
+    noteSpendable: isSpendSpendableBeforeConfirm,
     disclosureState: "not_requested" as const,
-    bindings: { chainId: input.chainId, pool: input.pool, poolVersion: input.poolVersion, applicationId: input.applicationId, action: input.action },
+    bindings: { chainId: input.chainId, pool: input.pool, poolVersion: input.poolVersion, applicationId: input.applicationId, action, destination: input.destination },
   };
   if (!input.receipt) return { ...base, confirmed: false, status: "failed" as const, reason: "RECEIPT_MISSING" as const };
   if (input.receipt.status !== "0x1") return { ...base, confirmed: false, status: "failed" as const, reason: "RECEIPT_REVERTED" as const };
-  const decoded = (input.receipt.logs ?? []).map(decodePrivateTransaction).filter(Boolean);
+  const decoded = (input.receipt.logs ?? []).map(decodePrivateTransaction).filter(Boolean) as DecodedPrivateTransaction[];
   if (decoded.length === 0) return { ...base, confirmed: false, status: "failed" as const, reason: "EVENT_MISSING" as const };
   const event = decoded.find((candidate) => matches(candidate, input));
   if (!event) return { ...base, confirmed: false, status: "failed" as const, reason: "EVENT_MISMATCH" as const };
-
   const inclusionBlock = input.receipt.blockNumber !== undefined ? BigInt(input.receipt.blockNumber) : undefined;
   const headBlock = input.headBlockNumber !== undefined ? BigInt(input.headBlockNumber) : undefined;
 
@@ -177,20 +333,21 @@ export function reconcileFujiOperation(input: FujiOperationBinding & {
       canonicalBlockHash: input.receipt.blockHash,
       verifiedAtBlock: Number(headBlock),
     };
+    const confirmedNoteSpendable = (action === 1 || action === 4 || input.kind === "deposit" || input.kind === "swap");
     return {
       ...base,
       confirmed: true,
       status: "confirmed" as const,
       confirmations,
       finalityProvenance,
-      noteSpendable: input.kind === "withdrawal" ? false : base.noteSpendable,
+      noteSpendable: confirmedNoteSpendable,
       event,
     };
   }
 
-  return { ...base, confirmed: true, status: "confirmed" as const, noteSpendable: input.kind === "withdrawal" ? false : base.noteSpendable, event };
+  const confirmedNoteSpendable = (action === 1 || action === 4 || input.kind === "deposit" || input.kind === "swap");
+  return { ...base, confirmed: true, status: "confirmed" as const, noteSpendable: confirmedNoteSpendable, event };
 }
-
 export async function broadcastFujiTransaction(input: {
   rpc: FujiRpc;
   transaction: Record<string, unknown>;

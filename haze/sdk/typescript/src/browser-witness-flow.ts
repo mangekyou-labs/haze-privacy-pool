@@ -10,6 +10,8 @@ type Witness = { circom: Record<string, any>; auditFacts: BrowserAuditFacts; act
 type WitnessFactory = (input: Record<string, unknown>) => Witness;
 type PoolInput = { chainId: number; pool: string; poolVersion: string; applicationId: string };
 const NO_ENVELOPE: SealedEnvelope = { hash: `0x${"00".repeat(32)}`, bytes: "0x" };
+/** Stand-in until the real audit envelope is sealed; keeps the witness off its node:crypto dev-key fallback. The final build always overrides it. */
+const PENDING_AUDIT_ENVELOPE = NO_ENVELOPE;
 
 /** The account that owns the notes an operation creates for itself, so a scan can recover them. */
 export type NoteOwner = { spendingSecret: string; x25519PublicKey: string };
@@ -63,7 +65,7 @@ export function buildSealedBrowserWitness(input: {
   const blinding = nonzeroField(secrets.blinding);
   const actionReference = toHex(secrets.actionReference); const auditSalt = nonzeroField(secrets.auditSalt);
   const { spendingSecret, x25519PublicKey: x25519 } = input.owner;
-  const base = { ...input.witnessInput, secret: spendingSecret, blinding, x25519, actionReference, auditSalt };
+  const base = { ...input.witnessInput, secret: spendingSecret, blinding, x25519, actionReference, auditSalt, auditEnvelope: PENDING_AUDIT_ENVELOPE };
   const initial = input.buildWitness(base);
   const note = initial.note as Record<string, string | number>;
   const recipient = isZeroCommitment(String(initial.circom?.outputCommitment0 ?? ""))
@@ -142,6 +144,7 @@ export function buildSealedBrowserTransferWitness(input: {
     changeX25519,
     actionReference,
     auditSalt,
+    auditEnvelope: PENDING_AUDIT_ENVELOPE,
     treeLeaves: input.treeLeaves,
     membershipLeaves: input.membershipLeaves,
   };

@@ -32,8 +32,11 @@ export type BrowserTransactionMetadata = {
   transactionHash?: string;
   target?: string;
   action?: number;
+  destination?: string;
+  pool?: string;
+  stage?: "preparing" | "broadcast" | "mined" | "finalized" | "failed";
   finalityProvenance?: {
-    inclusionBlock: number;
+    inclusionBlock?: number;
     confirmationCount: number;
     canonicalBlockHash?: string;
     verifiedAtBlock?: number;

@@ -5,7 +5,7 @@ import { createMemoryIndexedDb } from "../sdk/typescript/src/browser-operation-v
 import { deriveEnvelopePublicKey, sealRecipientNote } from "../sdk/typescript/src/envelope.ts";
 import { PRIVATE_TRANSACTION_TOPIC } from "../sdk/typescript/src/fuji-reconciliation.ts";
 import { encryptionKeyHash, noteCommitment, notePublicKey, nullifier } from "../sdk/typescript/src/note.ts";
-import { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource } from "../sdk/typescript/src/note-store.ts";
+import { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource, snapshotLogSource } from "../sdk/typescript/src/note-store.ts";
 import { privateTransactionLog } from "../dev/private-transaction-log.mjs";
 import { buildLiveDepositWitness, buildLiveTransferWitness } from "../dev/operator-circuit-witness.mjs";
 import { buildSealedBrowserTransferWitness, buildSealedBrowserWitness } from "../sdk/typescript/src/browser-witness-flow.ts";
@@ -97,6 +97,21 @@ test("leaf indexes count every application's outputs, skip zero commitments and 
   await store.sync();
   assert.deepEqual(store.leaves().map((leaf) => leaf.commitment), [field(0x61), field(0x51), note.commitment]);
   assert.equal((await store.take(1n, "op")).at(0).leafIndex, 2);
+});
+
+test("spendable notes carry the creating action and leave out reserved and spent notes", async () => {
+  const shielded = ourNote({ value: 3, secret: 31, blinding: 32 });
+  const received = ourNote({ value: 4, secret: 33, blinding: 34 });
+  const source = memoryLogSource([deposit(1, shielded), privateTransaction({ block: 2, action: 2, outputs: [received.output] })]);
+  const store = await open({ source });
+  await store.sync();
+  assert.deepEqual(store.spendableNotes().map((note) => [note.leafIndex, note.action]), [[0, 1], [1, 2]]);
+
+  await store.take(4n, "op");
+  assert.deepEqual(store.spendableNotes().map((note) => note.leafIndex), [0]);
+  source.append([spend(3, nullifierOf(shielded, 0))]);
+  await store.sync();
+  assert.deepEqual(store.spendableNotes(), []);
 });
 
 test("a later input nullifier marks the note spent", async () => {
@@ -359,4 +374,22 @@ test("the RPC log source reads from the deploy block in capped ranges", async ()
   assert.deepEqual(calls.map(([from, to]) => [from, to]), [[1000, 2999], [3000, 4999], [5000, 5000]]);
   assert.ok(calls.every(([, , address, topic]) => address === POOL && topic === PRIVATE_TRANSACTION_TOPIC));
   await assert.rejects(() => rpcLogSource(async () => null, POOL).logs(0, 1), /LOGS_UNAVAILABLE/);
+});
+
+test("the snapshot log source takes its head from the latest log and scans only new blocks", async () => {
+  const note = ourNote({ value: 40, secret: 61, blinding: 62 });
+  const history = [otherDeposit(103)];
+  let reads = 0;
+  const store = await open({ source: snapshotLogSource(async () => { reads += 1; return [...history]; }), deployBlock: 100 });
+  await store.sync();
+  assert.equal(store.leaves().length, 1);
+
+  history.push(deposit(110, note));
+  await store.sync();
+  assert.equal(store.leaves().length, 2);
+  assert.equal(store.balance(), 40n);
+
+  await store.sync();
+  assert.equal(store.leaves().length, 2);
+  assert.equal(reads, 3);
 });

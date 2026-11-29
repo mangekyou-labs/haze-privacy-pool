@@ -15,29 +15,35 @@ import { useRouter } from "next/navigation";
 import {
   canSilentResume,
   clearPersistedWalletSession,
+  INITIAL_VAULT_HYDRATION,
   loadPersistedWalletSession,
+  markVaultClosed,
+  markVaultOpened,
   savePersistedWalletSession,
+  shouldReusePersistedSignatures,
   type PersistedWalletSession,
 } from "../../../packages/ui/src/wallet-session.ts";
+import { injectedProvider } from "../../../packages/ui/src/wallet-provider.ts";
 import { encodeHazeAddress } from "../../../../sdk/typescript/src/address.ts";
 import {
   deriveBrowserShieldedAccountFromSignature,
   type BrowserShieldedAccount,
 } from "../../../../sdk/typescript/src/browser-crypto.ts";
 import { notePublicKey } from "../../../../sdk/typescript/src/note.ts";
+import { FUJI_V2 } from "../../../../sdk/typescript/src/fuji-v2-defaults.ts";
 import {
   createBrowserOperationVault,
   createIndexedDbOperationStore,
   deriveBrowserVaultKey,
   type BrowserOperationVault,
 } from "../../../../sdk/typescript/src/browser-operation-vault.ts";
-import { createNoteStore, rpcLogSource, type NoteStore } from "../../../../sdk/typescript/src/note-store.ts";
-import fujiDeployment from "../../../../deployments/fuji-v1.live.json";
+import type { FujiLog } from "../../../../sdk/typescript/src/fuji-reconciliation.ts";
+import { createNoteStore, snapshotLogSource, type NoteStore } from "../../../../sdk/typescript/src/note-store.ts";
 
 const CHAIN_ID = 43113;
 const CHAIN_HEX = "0xa869";
 const APPLICATION_ID = `0x${"00".repeat(30)}0a11`;
-const POOL_B002 = "0x00BEB0A5D709d0F093952fD374Dbbf3d0d21d550";
+const POOL_B002: string = process.env.NEXT_PUBLIC_HAZE_POOL || FUJI_V2.pool;
 const POOL_VERSION_B002 = `0x${"00".repeat(30)}b001`;
 // Scan checkpoints from before the Note store. They held guessed leaf indexes, so they are dropped.
 const LEGACY_SCAN_DATABASE = "haze-fuji-scan-v1";
@@ -54,37 +60,23 @@ function deleteLegacyScanDatabase(): Promise<void> {
   });
 }
 
-export type EthereumProvider = {
-  request(input: { method: string; params?: unknown[] }): Promise<unknown>;
-  on?(event: string, listener: (...args: unknown[]) => void): void;
-  removeListener?(event: string, listener: (...args: unknown[]) => void): void;
-};
+// Wallet RPCs cap eth_getLogs at 100 blocks, so scans read the pool history from the app's logs route.
+async function readPoolLogs(): Promise<FujiLog[]> {
+  const res = await fetch(`/api/v1/pool/logs?address=${encodeURIComponent(POOL_B002)}`, { cache: "no-store" });
+  const body = (await res.json().catch(() => ({}))) as { logs?: FujiLog[]; error?: string };
+  if (!res.ok || !Array.isArray(body.logs)) throw new Error(body.error || "LOGS_UNAVAILABLE");
+  return body.logs;
+}
 
-type WindowWithInjectedProviders = Window & {
-  avalanche?: EthereumProvider;
-  ethereum?: EthereumProvider & {
-    isAvalanche?: boolean;
-    isRabby?: boolean;
-    isMetaMask?: boolean;
-  };
-};
-
-export type EIP6963ProviderDetail = {
-  info: {
-    uuid: string;
-    name: string;
-    icon: string;
-    rdns: string;
-  };
-  provider: EthereumProvider;
-};
+type Ethereum = { request(input: { method: string; params?: unknown[] }): Promise<unknown> };
 
 export type WalletSessionState = {
   address: string;
   myHazeAddress: string;
   status: "disconnected" | "connecting" | "connected";
   error: string;
-  activeProvider: EthereumProvider | null;
+  vaultReady: boolean;
+  vaultGeneration: number;
   vaultRef: MutableRefObject<BrowserOperationVault | undefined>;
   accountRef: MutableRefObject<BrowserShieldedAccount | undefined>;
   noteStoreRef: MutableRefObject<NoteStore | undefined>;
@@ -92,17 +84,14 @@ export type WalletSessionState = {
   shieldedBalance: bigint;
   /** Scan for new notes, then refresh `shieldedBalance`. Rejects if the scan fails. */
   syncNotes(): Promise<void>;
-  connect(provider?: EthereumProvider, rdns?: string): Promise<void>;
+  connect(): Promise<void>;
   disconnect(): Promise<void>;
-  openConnectModal(): void;
-  closeConnectModal(): void;
 };
 
 const WalletSessionContext = createContext<WalletSessionState | null>(null);
 
-function defaultEthereum(): EthereumProvider | null {
-  if (typeof window === "undefined") return null;
-  return (window as WindowWithInjectedProviders).ethereum ?? null;
+function ethereum(): Ethereum {
+  return injectedProvider();
 }
 
 function syncAddressCookie(address?: string | null) {
@@ -117,24 +106,31 @@ function syncAddressCookie(address?: string | null) {
 
 export function WalletSessionProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const [address, setAddress] = useState("");
-  const [myHazeAddress, setMyHazeAddress] = useState("");
-  const [status, setStatus] = useState<WalletSessionState["status"]>("disconnected");
+  const [address, setAddress] = useState<string>(() => {
+    if (typeof window !== "undefined") {
+      const persisted = loadPersistedWalletSession(window.sessionStorage);
+      return persisted?.address || "";
+    }
+    return "";
+  });
+  const [myHazeAddress, setMyHazeAddress] = useState<string>("");
+  const [status, setStatus] = useState<WalletSessionState["status"]>(() => {
+    if (typeof window !== "undefined") {
+      const persisted = loadPersistedWalletSession(window.sessionStorage);
+      return persisted?.address ? "connected" : "disconnected";
+    }
+    return "disconnected";
+  });
   const [error, setError] = useState("");
-  const [activeProvider, setActiveProvider] = useState<EthereumProvider | null>(null);
-  const [discoveredProviders, setDiscoveredProviders] = useState<EIP6963ProviderDetail[]>([]);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [modalMessage, setModalMessage] = useState("");
-  const [connectingWalletName, setConnectingWalletName] = useState("");
+  const [vaultHydration, setVaultHydration] = useState(INITIAL_VAULT_HYDRATION);
+  const { vaultReady, vaultGeneration } = vaultHydration;
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
-
   const account = useRef<BrowserShieldedAccount | undefined>(undefined);
   const vault = useRef<BrowserOperationVault | undefined>(undefined);
   const noteStore = useRef<NoteStore | undefined>(undefined);
   const openedFor = useRef("");
   const [shieldedBalance, setShieldedBalance] = useState(0n);
 
-  // Monitor DOM for #haze-session-root and replace SSR fallback cleanly
   useEffect(() => {
     const updateTarget = () => {
       const root = document.getElementById("haze-session-root");
@@ -153,26 +149,37 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
     return () => observer.disconnect();
   }, []);
 
-  // EIP-6963 provider announcement listener
+  // Intercept all internal navigation links for client-side routing to keep session mounted across tab changes
   useEffect(() => {
-    const handleAnnouncement = (event: Event) => {
-      const customEvent = event as CustomEvent<EIP6963ProviderDetail>;
-      if (!customEvent.detail || !customEvent.detail.info) return;
-      setDiscoveredProviders((prev) => {
-        if (prev.some((p) => p.info.rdns === customEvent.detail.info.rdns || p.info.uuid === customEvent.detail.info.uuid)) {
-          return prev;
+    const handleLinkClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      const link = target?.closest<HTMLAnchorElement>(
+        "a.haze-tab, a.haze-more-link, a.haze-side-link, a.haze-brand, a.haze-plane-link, a.haze-button, a[href]",
+      );
+      if (link && link.href) {
+        const url = new URL(link.href, window.location.origin);
+        if (
+          url.origin === window.location.origin &&
+          !url.pathname.startsWith("/api") &&
+          !url.pathname.startsWith("/_next") &&
+          !link.hasAttribute("download") &&
+          link.target !== "_blank" &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          event.button === 0
+        ) {
+          event.preventDefault();
+          router.push(`${url.pathname}${url.search}${url.hash}`);
         }
-        return [...prev, customEvent.detail];
-      });
+      }
     };
-
-    window.addEventListener("eip6963:announceProvider", handleAnnouncement);
-    window.dispatchEvent(new Event("eip6963:requestProvider"));
-
+    document.addEventListener("click", handleLinkClick);
     return () => {
-      window.removeEventListener("eip6963:announceProvider", handleAnnouncement);
+      document.removeEventListener("click", handleLinkClick);
     };
-  }, []);
+  }, [router]);
 
   const syncNotes = useCallback(async () => {
     const store = noteStore.current;
@@ -184,13 +191,8 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const openVault = useCallback(async (
-    unlockSignature: string,
-    wallet: string,
-    selected: BrowserShieldedAccount,
-    provider: EthereumProvider,
-  ) => {
-    // The resume effect re-runs when providers change. Reopening mid-operation would release its reservation.
+  const openVault = useCallback(async (unlockSignature: string, wallet: string, selected: BrowserShieldedAccount) => {
+    // Reopening mid-operation would release its reservation.
     if (vault.current && noteStore.current && openedFor.current === wallet.toLowerCase()) return vault.current;
     const database = createIndexedDbOperationStore();
     const binding = { chainId: CHAIN_ID, applicationId: APPLICATION_ID, pool: POOL_B002, wallet };
@@ -201,10 +203,10 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
         pool: POOL_B002,
         poolVersion: POOL_VERSION_B002,
         applicationId: APPLICATION_ID,
-        deployBlock: fujiDeployment.poolDeployBlock,
+        deployBlock: FUJI_V2.deploymentBlock,
       },
       account: wallet,
-      source: rpcLogSource((method, params) => provider.request({ method, params }), POOL_B002),
+      source: snapshotLogSource(readPoolLogs),
       storage: database,
       key: await deriveBrowserVaultKey(unlockSignature, binding),
       ikm: selected.x25519Secret,
@@ -224,147 +226,117 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
   }, [syncNotes]);
 
   const persistSession = useCallback(
-    (wallet: string, keyDerivationSignature: string, vaultUnlockSignature: string, providerRdns?: string) => {
+    (wallet: string, keyDerivationSignature: string, vaultUnlockSignature: string) => {
       savePersistedWalletSession(
-        { address: wallet, keyDerivationSignature, vaultUnlockSignature, providerRdns },
+        { address: wallet, keyDerivationSignature, vaultUnlockSignature },
         window.sessionStorage,
       );
     },
     [],
   );
 
-  // Silent resume: check accounts and load vault
+  // Silent resume: eth_accounts only; reconstruct vault only when storage matches.
   useEffect(() => {
     let cancelled = false;
-    const tryResume = async () => {
+    (async () => {
       try {
+        const accounts = (await ethereum().request({ method: "eth_accounts" })) as string[];
+        if (cancelled) return;
         const persisted = loadPersistedWalletSession(window.sessionStorage);
-        if (!persisted) return;
-        let provider = activeProvider;
-        if (!provider && persisted.providerRdns) {
-          const match = discoveredProviders.find((p) => p.info.rdns === persisted.providerRdns);
-          if (match) {
-            provider = match.provider;
-          }
-        }
-        if (!provider) {
-          provider = defaultEthereum();
-        }
-        if (!provider) return;
-        const accounts = (await provider.request({ method: "eth_accounts" })) as string[];
-        if (cancelled || !accounts || accounts.length === 0) return;
         const resume = canSilentResume({ authorizedAccounts: accounts, persisted });
         if (!resume.ok) return;
-        const selected = accountFromSignature(persisted.keyDerivationSignature, resume.address);
+        const selected = accountFromSignature(persisted!.keyDerivationSignature, resume.address);
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
-        await openVault(persisted.vaultUnlockSignature, resume.address, selected, provider);
+        await openVault(persisted!.vaultUnlockSignature, resume.address, selected);
         if (cancelled) return;
+        setVaultHydration((previous) => markVaultOpened(previous));
         setAddress(resume.address);
-        setActiveProvider(provider);
-        setStatus("connected");
         syncAddressCookie(resume.address);
+        setStatus("connected");
       } catch {
-        // Stay disconnected without crashing
+        // No provider or no matching session: stay disconnected without a popup.
       }
-    };
-    tryResume();
+    })();
     return () => {
       cancelled = true;
     };
-  }, [discoveredProviders, openVault, activeProvider]);
+  }, [openVault]);
 
-  const connect = useCallback(
-    async (explicitProvider?: EthereumProvider, rdns?: string) => {
-      const provider = explicitProvider ?? activeProvider ?? defaultEthereum();
-      if (!provider) {
-        setError("No Ethereum provider available. Please install a supported wallet.");
-        return;
+  const connect = useCallback(async () => {
+    setStatus("connecting");
+    setError("");
+    try {
+      const accounts = (await ethereum().request({ method: "eth_requestAccounts" })) as string[];
+      const wallet = accounts[0];
+      const currentChain = await ethereum().request({ method: "eth_chainId" });
+      console.log("[WALLET PROVIDER] connect() accounts:", accounts, "chainId:", currentChain);
+      if (!wallet || String(currentChain).toLowerCase() !== CHAIN_HEX.toLowerCase()) {
+        throw new Error(`FUJI_REQUIRED: current chain is ${currentChain}, expected ${CHAIN_HEX}`);
       }
-      setStatus("connecting");
-      setError("");
-      try {
-        console.log("[WALLET] Requesting accounts...");
-        const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
-        const wallet = accounts[0];
-        console.log("[WALLET] Accounts received:", accounts);
-        if (!wallet) throw new Error("NO_ACCOUNT_SELECTED");
-
-        let chainId = (await provider.request({ method: "eth_chainId" })) as string;
-        console.log("[WALLET] Current chainId:", chainId);
-        if (chainId !== CHAIN_HEX && Number(chainId) !== CHAIN_ID) {
-          try {
-            await provider.request({
-              method: "wallet_switchEthereumChain",
-              params: [{ chainId: CHAIN_HEX }],
-            });
-            chainId = (await provider.request({ method: "eth_chainId" })) as string;
-          } catch {
-            throw new Error("FUJI_REQUIRED");
-          }
-        }
-        const keyDerivationTypedData = {
-          types: {
-            EIP712Domain: [
-              { name: "name", type: "string" },
-              { name: "version", type: "string" },
-              { name: "chainId", type: "uint256" },
-              { name: "verifyingContract", type: "address" },
-            ],
-            HazeKeyDerivation: [
-              { name: "wallet", type: "address" },
-              { name: "applicationId", type: "bytes32" },
-              { name: "poolVersion", type: "bytes32" },
-            ],
-          },
-          primaryType: "HazeKeyDerivation",
-          domain: {
-            name: "Haze Shielded Account",
-            version: "1",
-            chainId: CHAIN_ID,
-            verifyingContract: POOL_B002,
-          },
-          message: {
-            wallet,
-            applicationId: APPLICATION_ID,
-            poolVersion: POOL_VERSION_B002,
-          },
-        };
-        console.log("[WALLET] Requesting key derivation signature...");
-        const keySig = (await provider.request({
-          method: "eth_signTypedData_v4",
-          params: [wallet, JSON.stringify(keyDerivationTypedData)],
-        })) as string;
-        console.log("[WALLET] Key derivation signed. Requesting vault unlock signature...");
-        const selected = accountFromSignature(keySig, wallet);
-        const unlockSig = (await provider.request({
-          method: "personal_sign",
-          params: [`Unlock Haze Fuji recovery vault\n${APPLICATION_ID}\n${POOL_B002}`, wallet],
-        })) as string;
-        console.log("[WALLET] Vault unlock signed. Opening browser vault...");
-        await openVault(unlockSig, wallet, selected, provider);
-        console.log("[WALLET] Vault opened successfully.");
+      const persisted = loadPersistedWalletSession(window.sessionStorage);
+      if (shouldReusePersistedSignatures({ accounts, persisted }) && persisted) {
+        const selected = accountFromSignature(persisted.keyDerivationSignature, wallet);
+        await openVault(persisted.vaultUnlockSignature, wallet, selected);
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
-        persistSession(wallet, keySig, unlockSig, rdns);
+        setVaultHydration((previous) => markVaultOpened(previous));
         setAddress(wallet);
-        setActiveProvider(provider);
-        setStatus("connected");
         syncAddressCookie(wallet);
-        setIsModalOpen(false);
-        setConnectingWalletName("");
-        console.log("[WALLET] Connect complete for address:", wallet);
-      } catch (err: unknown) {
-        console.error("[WALLET] Connect error:", err);
-        setStatus("disconnected");
-        setConnectingWalletName("");
-        const msg = err instanceof Error ? err.message : String(err ?? "WALLET_ERROR");
-        setError(msg);
-        setModalMessage(msg === "FUJI_REQUIRED" ? "Please switch your wallet to Avalanche Fuji testnet." : msg);
+        setStatus("connected");
+        return;
       }
-    },
-    [activeProvider, openVault, persistSession],
-  );
+
+      const keyDerivationTypedData = {
+        types: {
+          EIP712Domain: [
+            { name: "name", type: "string" },
+            { name: "version", type: "string" },
+            { name: "chainId", type: "uint256" },
+            { name: "verifyingContract", type: "address" },
+          ],
+          HazeKeyDerivation: [
+            { name: "wallet", type: "address" },
+            { name: "applicationId", type: "bytes32" },
+            { name: "poolVersion", type: "bytes32" },
+          ],
+        },
+        primaryType: "HazeKeyDerivation",
+        domain: {
+          name: "Haze Shielded Account",
+          version: "1",
+          chainId: CHAIN_ID,
+          verifyingContract: POOL_B002,
+        },
+        message: {
+          wallet,
+          applicationId: APPLICATION_ID,
+          poolVersion: POOL_VERSION_B002,
+        },
+      };
+      const keySig = (await ethereum().request({
+        method: "eth_signTypedData_v4",
+        params: [wallet, JSON.stringify(keyDerivationTypedData)],
+      })) as string;
+      const selected = accountFromSignature(keySig, wallet);
+      const unlockSig = (await ethereum().request({
+        method: "personal_sign",
+        params: [`Unlock Haze Fuji recovery vault\n${APPLICATION_ID}\n${POOL_B002}`, wallet],
+      })) as string;
+      await openVault(unlockSig, wallet, selected);
+      account.current = selected;
+      setMyHazeAddress(deriveHazeAddress(selected));
+      persistSession(wallet, keySig, unlockSig);
+      setVaultHydration((previous) => markVaultOpened(previous));
+      setAddress(wallet);
+      syncAddressCookie(wallet);
+      setStatus("connected");
+    } catch (error) {
+      console.error("[WALLET PROVIDER] connect error:", error);
+      setStatus("disconnected");
+      setError(error instanceof Error ? error.message : "WALLET_ERROR");
+    }
+  }, [openVault, persistSession]);
 
   const disconnect = useCallback(async () => {
     clearPersistedWalletSession(window.sessionStorage);
@@ -373,63 +345,14 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
     openedFor.current = "";
     account.current = undefined;
     setShieldedBalance(0n);
+    setVaultHydration(markVaultClosed());
     setAddress("");
     setMyHazeAddress("");
     setError("");
-    setActiveProvider(null);
     setStatus("disconnected");
-    setIsModalOpen(false);
     syncAddressCookie(null);
+    // No location.reload(): in-memory keys drop; provider state survives a tab switch.
   }, []);
-
-  const openConnectModal = useCallback(() => {
-    if (status === "connected") return;
-    setError("");
-    setModalMessage("");
-    setIsModalOpen(true);
-  }, [status]);
-
-  const closeConnectModal = useCallback(() => {
-    setIsModalOpen(false);
-    setConnectingWalletName("");
-  }, []);
-
-  // Intercept navigation links for client-side routing to keep session mounted
-  useEffect(() => {
-    const handleLinkClick = (event: MouseEvent) => {
-      const target = event.target as HTMLElement | null;
-      const link = target?.closest<HTMLAnchorElement>("a.haze-tab, a.haze-more-link, a.haze-side-link, a.haze-brand, a.haze-plane-link");
-      if (link && link.href) {
-        const url = new URL(link.href, window.location.origin);
-        if (
-          url.origin === window.location.origin &&
-          !event.ctrlKey &&
-          !event.metaKey &&
-          !event.shiftKey &&
-          !event.altKey &&
-          event.button === 0
-        ) {
-          event.preventDefault();
-          router.push(`${url.pathname}${url.search}${url.hash}`);
-        }
-      }
-    };
-    document.addEventListener("click", handleLinkClick);
-    return () => {
-      document.removeEventListener("click", handleLinkClick);
-    };
-  }, [router]);
-
-  // Sync session state with DOM elements if present
-  useEffect(() => {
-    const chips = document.querySelectorAll("[data-shielded-balance]");
-    if (chips.length > 0 && noteStore.current) {
-      const formatted = (Number(shieldedBalance) / 1_000_000).toFixed(2);
-      chips.forEach((c) => {
-        c.textContent = `${formatted} USDC`;
-      });
-    }
-  }, [address, status, shieldedBalance]);
 
   const value = useMemo(
     () => ({
@@ -437,7 +360,8 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
       myHazeAddress,
       status,
       error,
-      activeProvider,
+      vaultReady,
+      vaultGeneration,
       vaultRef: vault,
       accountRef: account,
       noteStoreRef: noteStore,
@@ -445,14 +369,12 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
       syncNotes,
       connect,
       disconnect,
-      openConnectModal,
-      closeConnectModal,
     }),
-    [address, myHazeAddress, status, error, activeProvider, shieldedBalance, syncNotes, connect, disconnect, openConnectModal, closeConnectModal],
+    [address, myHazeAddress, status, error, vaultReady, vaultGeneration, shieldedBalance, syncNotes, connect, disconnect],
   );
 
   const sessionControl = (
-    <div className="haze-session-control" data-session-status={status}>
+    <div className="haze-session-control" data-session-status={status} data-vault-ready={vaultReady ? "true" : "false"}>
       {status === "connected" && address ? (
         <>
           <span className="haze-chip haze-chip-wallet" data-address={address}>
@@ -472,167 +394,19 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
           className="haze-button haze-session-connect"
           type="button"
           data-action="connect"
-          onClick={() => void openConnectModal()}
+          onClick={() => void connect()}
           disabled={status === "connecting"}
         >
-          {status === "connecting" ? "Connecting…" : "Connect wallet"}
+          {status === "connecting" ? "Connecting…" : "Connect"}
         </button>
       )}
     </div>
   );
 
-  // Resolved wallet choices: Core, Rabby, MetaMask + announced EIP-6963 + WalletConnect
-  const handleSelectWallet = (name: string, provider?: EthereumProvider, rdns?: string) => {
-    setModalMessage("");
-    if (name === "WalletConnect") {
-      const projectId = process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID;
-      if (!projectId) {
-        setModalMessage("WalletConnect is not configured");
-        return;
-      }
-      return;
-    }
-
-    let targetProvider = provider;
-    if (!targetProvider && typeof window !== "undefined") {
-      const win = window as WindowWithInjectedProviders;
-      if (name === "Core" && (win.avalanche || win.ethereum?.isAvalanche)) {
-        targetProvider = win.avalanche || win.ethereum;
-      } else if (name === "Rabby" && win.ethereum?.isRabby) {
-        targetProvider = win.ethereum;
-      } else if (name === "MetaMask" && win.ethereum?.isMetaMask) {
-        targetProvider = win.ethereum;
-      } else if (win.ethereum) {
-        targetProvider = win.ethereum;
-      }
-    }
-
-    if (!targetProvider) {
-      setModalMessage(`${name} is not installed`);
-      return;
-    }
-
-    setConnectingWalletName(name);
-    connect(targetProvider, rdns);
-  };
-
-  const isWalletInstalled = (name: string, rdns?: string) => {
-    if (discoveredProviders.some((p) => p.info.name.toLowerCase().includes(name.toLowerCase()) || p.info.rdns === rdns)) {
-      return true;
-    }
-    if (typeof window === "undefined") return false;
-    const win = window as WindowWithInjectedProviders;
-    if (name === "Core") return Boolean(win.avalanche || win.ethereum?.isAvalanche);
-    if (name === "Rabby") return Boolean(win.ethereum?.isRabby);
-    if (name === "MetaMask") return Boolean(win.ethereum?.isMetaMask);
-    return false;
-  };
-
   return (
     <WalletSessionContext.Provider value={value}>
       {children}
       {portalTarget ? createPortal(sessionControl, portalTarget) : null}
-
-      {/* EIP-6963 Wallet Modal Overlay */}
-      {isModalOpen && (
-        <div className="haze-modal-backdrop" onClick={closeConnectModal}>
-          <div
-            className="haze-modal-dialog haze-wallet-modal"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-labelledby="wallet-modal-title"
-          >
-            <div className="haze-modal-header">
-              <h2 id="wallet-modal-title" className="haze-title" style={{ margin: 0, fontSize: "18px" }}>
-                {status === "connecting" ? "Connecting…" : "Connect Wallet"}
-              </h2>
-              <button
-                type="button"
-                className="haze-modal-close"
-                onClick={closeConnectModal}
-                aria-label="Close modal"
-              >
-                ✕
-              </button>
-            </div>
-
-            {status === "connecting" ? (
-              <div className="haze-connecting-state" style={{ padding: "24px 0", textAlign: "center" }}>
-                <div className="haze-spinner" style={{ margin: "0 auto 16px" }}></div>
-                <p style={{ margin: 0, fontWeight: 600 }}>
-                  Connecting to {connectingWalletName || "Wallet"}…
-                </p>
-                <p className="haze-muted" style={{ fontSize: "12px", marginTop: "8px" }}>
-                  Please approve the connection and sign the recovery vault unlock in your wallet.
-                </p>
-              </div>
-            ) : (
-              <div className="haze-wallet-list" style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "16px" }}>
-                {/* Core */}
-                <button
-                  type="button"
-                  className="haze-wallet-row"
-                  onClick={() => handleSelectWallet("Core", undefined, "app.core.extension")}
-                >
-                  <span className="haze-wallet-name">Core</span>
-                  <span className="haze-badge">{isWalletInstalled("Core", "app.core.extension") ? "Installed" : "Install"}</span>
-                </button>
-
-                {/* Rabby */}
-                <button
-                  type="button"
-                  className="haze-wallet-row"
-                  onClick={() => handleSelectWallet("Rabby", undefined, "io.rabby")}
-                >
-                  <span className="haze-wallet-name">Rabby</span>
-                  <span className="haze-badge">{isWalletInstalled("Rabby", "io.rabby") ? "Installed" : "Install"}</span>
-                </button>
-
-                {/* MetaMask */}
-                <button
-                  type="button"
-                  className="haze-wallet-row"
-                  onClick={() => handleSelectWallet("MetaMask", undefined, "io.metamask")}
-                >
-                  <span className="haze-wallet-name">MetaMask</span>
-                  <span className="haze-badge">{isWalletInstalled("MetaMask", "io.metamask") ? "Installed" : "Install"}</span>
-                </button>
-
-                {/* Other Discovered Providers */}
-                {discoveredProviders
-                  .filter((p) => !["core", "rabby", "metamask"].some((k) => p.info.name.toLowerCase().includes(k)))
-                  .map((p) => (
-                    <button
-                      key={p.info.uuid}
-                      type="button"
-                      className="haze-wallet-row"
-                      onClick={() => handleSelectWallet(p.info.name, p.provider, p.info.rdns)}
-                    >
-                      <span className="haze-wallet-name">{p.info.name}</span>
-                      <span className="haze-badge">Installed</span>
-                    </button>
-                  ))}
-
-                {/* WalletConnect */}
-                <button
-                  type="button"
-                  className="haze-wallet-row"
-                  onClick={() => handleSelectWallet("WalletConnect")}
-                >
-                  <span className="haze-wallet-name">WalletConnect</span>
-                  <span className="haze-badge haze-muted">QR Code</span>
-                </button>
-              </div>
-            )}
-
-            {modalMessage && (
-              <div className="haze-banner" style={{ marginTop: "16px" }} role="alert">
-                {modalMessage}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
     </WalletSessionContext.Provider>
   );
 }

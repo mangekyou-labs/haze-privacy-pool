@@ -110,6 +110,8 @@ test("browser secrets use browser cryptography for notes, bindings, and distinct
   assert.equal(secrets.recipientHpkeSeed.length, 32);
   assert.equal(secrets.changeHpkeSeed.length, 32);
   assert.equal(secrets.auditHpkeSeed.length, 32);
+  assert.equal(secrets.recipientNoteSecret.length, 32);
+  assert.equal(secrets.recipientBlinding.length, 32);
   assert.notDeepEqual([...secrets.noteSecret], [...secrets.blinding]);
   assert.equal(new Set(Object.values(secrets).map((bytes) => bytes[0])).size, 9);
 });

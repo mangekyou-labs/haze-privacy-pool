@@ -57,7 +57,7 @@ export {
   sealRecipientNote,
 } from "./envelope.ts";
 export type { Envelope, EnvelopePurpose, RecipientPlaintext, SealedEnvelope } from "./envelope.ts";
-export { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource } from "./note-store.ts";
+export { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource, snapshotLogSource } from "./note-store.ts";
 export type { NoteStore, OwnedNote, PoolLogSource, RejectedNote, ScanState, TreeLeaf } from "./note-store.ts";
 export {
   DEVELOPMENT_AUDIT_IKM,
@@ -107,6 +107,7 @@ export {
   checkSpendPublicInputs,
   createProverSession,
   deriveShieldedAccount,
+  deriveShieldedAccountFromSignature,
   developmentProofDigest,
   handleProverWorkerMessage,
   hashArtifactSet,
@@ -121,6 +122,7 @@ export type {
   ProverErrorCode,
   ShieldedAccount,
   ShieldedAccountRequest,
+  ShieldedAccountSignatureRequest,
 } from "./prover.ts";
 export {
   ApplicationStatus,
@@ -150,13 +152,56 @@ export type { EmergencyExitRequest } from "./emergency.ts";
 export {
   createArtifactCache,
   createBrowserProver,
+  generateBrowserSecrets,
+  loadFujiProvingArtifacts,
   selectCircuitArtifact,
 } from "./browser-prover.ts";
+export { encodeBrowserAuditRecord } from "./browser-audit.ts";
+export type { BrowserAuditFacts } from "./browser-audit.ts";
+export {
+  createBrowserOperationVault,
+  createIndexedDbOperationStore,
+  createMemoryIndexedDb,
+  deriveBrowserVaultKey,
+} from "./browser-operation-vault.ts";
+export type {
+  BrowserOperation,
+  BrowserOperationState,
+  BrowserOperationStore,
+  BrowserVaultBinding,
+} from "./browser-operation-vault.ts";
+export {
+  PRIVATE_TRANSACTION_TOPIC,
+  broadcastFujiTransaction,
+  decodePrivateTransaction,
+  reconcileFujiOperation,
+  recoverFujiOperation,
+} from "./fuji-reconciliation.ts";
+export type { FujiLog, FujiReceipt, FujiRpc } from "./fuji-reconciliation.ts";
+export { DEFAULT_HAZE_AUDIT_PUBLIC_KEY, DEFAULT_HAZE_DISCLOSURE_ORIGIN, planFujiWithdrawalDisclosure, requestFujiDisclosure } from "./render-disclosure.ts";
+export { ensureFujiMembershipRoot, executeFujiBrowserTransaction, updateFujiMembershipRoot } from "./browser-fuji-flow.ts";
+export { classifyBrowserError } from "./fuji-browser-error.ts";
+export type { BrowserErrorCategory, ClassifiedBrowserError } from "./fuji-browser-error.ts";
+export { createFujiMembershipStore, createMemoryMembershipStore, unionMembershipLeaves } from "./fuji-membership-store.ts";
+export type { FujiMembershipStore, MembershipLeaf } from "./fuji-membership-store.ts";
+export { buildSealedBrowserTransferWitness, buildSealedBrowserWitness } from "./browser-witness-flow.ts";
+export {
+  encodeBrowserFujiSpend,
+  encodeBrowserGroth16Proof,
+  encodeBrowserSwapAndShield,
+  encodeErc20Approve,
+  encodeMembershipRootUpdate,
+  planBrowserFujiSpend,
+  swapRouteHash,
+} from "./browser-fuji-contracts.ts";
 export type {
   ArtifactCache,
   BrowserProverConfig,
+  BrowserSecrets,
   BrowserWorker,
   CircuitArtifactManifest,
+  FujiProvingArtifact,
+  FujiProvingArtifactManifest,
 } from "./browser-prover.ts";
 export { createWorkflowClient } from "./workflow.ts";
 export type {
