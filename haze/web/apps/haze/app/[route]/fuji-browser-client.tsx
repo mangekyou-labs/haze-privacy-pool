@@ -226,6 +226,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
   // Standard Shield / Withdraw / Swap / Send workflow
   const executeSpendWorkflow = useCallback(async () => {
     if (!vault.current || !noteStoreRef.current || !shieldedAccount.current || !wallet) return connect();
+    const owner = shieldedAccount.current;
     const noteStore = noteStoreRef.current;
     const secrets = generateBrowserSecrets();
     const operationId = toHex(secrets.actionReference);
@@ -265,7 +266,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
       }
 
       const inputNote = isWithdrawal || isSend
-        ? await takeOneNote(noteStore, spendAmount, operationId, shieldedAccount.current.x25519PublicKey)
+        ? await takeOneNote(noteStore, spendAmount, operationId, owner.x25519PublicKey)
         : undefined;
 
       const common = {
@@ -299,6 +300,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           auditPublicKey: hexBytes(AUDIT_KEY),
           auditKeyVersion: 1n,
           caseTag: new TextEncoder().encode("SEND"),
+          owner,
           secrets,
           treeLeaves: leaves,
           membershipLeaves: storedMembers,
@@ -330,6 +332,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
             auditPublicKey: hexBytes(AUDIT_KEY),
             auditKeyVersion: 1n,
             caseTag: new TextEncoder().encode("SEND"),
+            owner,
             secrets,
             treeLeaves: leaves,
             membershipLeaves: storedMembers,
@@ -356,6 +359,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           auditPublicKey: hexBytes(AUDIT_KEY),
           auditKeyVersion: 1n,
           caseTag: new TextEncoder().encode("SWAP"),
+          owner,
           secrets,
         });
         if (wallet.toLowerCase() === POLICY_AUTHORITY.toLowerCase()) {
@@ -381,6 +385,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
             auditPublicKey: hexBytes(AUDIT_KEY),
             auditKeyVersion: 1n,
             caseTag: new TextEncoder().encode("SWAP"),
+            owner,
             secrets,
           });
         }
@@ -400,6 +405,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
           auditPublicKey: hexBytes(AUDIT_KEY),
           auditKeyVersion: 1n,
           caseTag: new TextEncoder().encode(isWithdrawal ? "WITHDRAWAL" : "DEPOSIT"),
+          owner,
           secrets,
         });
 
@@ -426,6 +432,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
             auditPublicKey: hexBytes(AUDIT_KEY),
             auditKeyVersion: 1n,
             caseTag: new TextEncoder().encode(isWithdrawal ? "WITHDRAWAL" : "DEPOSIT"),
+            owner,
             secrets,
           });
         }
@@ -618,6 +625,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
   // Migration from B002 to B003
   const migratePool = useCallback(async () => {
     if (!wallet || !vault.current || !noteStoreRef.current || !shieldedAccount.current) return connect();
+    const owner = shieldedAccount.current;
     const noteStore = noteStoreRef.current;
     const secrets = generateBrowserSecrets();
     const withdrawId = toHex(secrets.actionReference);
@@ -630,7 +638,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
 
       await syncNotes();
       if (noteStore.balance() === 0n) throw new Error("NO_NOTE_TO_MIGRATE");
-      const note = await takeOneNote(noteStore, DEFAULT_AMOUNT, withdrawId, shieldedAccount.current.x25519PublicKey);
+      const note = await takeOneNote(noteStore, DEFAULT_AMOUNT, withdrawId, owner.x25519PublicKey);
       const leaves = noteStore.leaves();
       const current = await readSnapshot();
 
@@ -655,6 +663,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
         auditPublicKey: hexBytes(AUDIT_KEY),
         auditKeyVersion: 1n,
         caseTag: new TextEncoder().encode("MIGRATE_WITHDRAW"),
+        owner,
         secrets,
       });
 
@@ -705,6 +714,7 @@ export function FujiBrowserClient({ route }: { route: string }) {
         auditPublicKey: hexBytes(AUDIT_KEY),
         auditKeyVersion: 1n,
         caseTag: new TextEncoder().encode("MIGRATE_DEPOSIT"),
+        owner,
         secrets: generateBrowserSecrets(),
       });
 

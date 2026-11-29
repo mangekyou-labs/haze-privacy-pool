@@ -157,7 +157,9 @@ test("browser transfer seals recipient and change envelopes under distinct ephem
   const user = "0xeD37fd0d6f0f69236e7472b36796e133d20ecc32";
   const applicationId = `0x${(0xa11n).toString(16).padStart(64, "0")}`;
   const poolVersion = `0x${(0xb001n).toString(16).padStart(64, "0")}`;
-  const facts = { chainId: 43113, pool, poolVersion, applicationId, auditPublicKey: new Uint8Array(32).fill(9), auditKeyVersion: 1n };
+  const ownerIkm = new Uint8Array(32).fill(3);
+  const owner = { spendingSecret: `0x${"00".repeat(31)}0b`, x25519PublicKey: deriveEnvelopePublicKey(ownerIkm) };
+  const facts = { chainId: 43113, pool, poolVersion, applicationId, auditPublicKey: new Uint8Array(32).fill(9), auditKeyVersion: 1n, owner };
   const deposit = buildSealedBrowserWitness({
     ...facts,
     buildWitness: buildLiveDepositWitness,
@@ -196,8 +198,9 @@ test("browser transfer seals recipient and change envelopes under distinct ephem
     ...recipientFacts,
     outputIndex: 1,
     commitment: sealed.witness.circom.outputCommitment1,
-    ikm: sealed.secrets.noteSecret,
+    ikm: ownerIkm,
     envelope: second,
   });
   assert.equal(change?.value, 600_000n);
+  assert.equal(change?.spendingSecret, owner.spendingSecret);
 });

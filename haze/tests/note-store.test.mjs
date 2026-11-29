@@ -7,6 +7,8 @@ import { PRIVATE_TRANSACTION_TOPIC } from "../sdk/typescript/src/fuji-reconcilia
 import { encryptionKeyHash, noteCommitment, notePublicKey, nullifier } from "../sdk/typescript/src/note.ts";
 import { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource } from "../sdk/typescript/src/note-store.ts";
 import { privateTransactionLog } from "../dev/private-transaction-log.mjs";
+import { buildLiveDepositWitness, buildLiveTransferWitness } from "../dev/operator-circuit-witness.mjs";
+import { buildSealedBrowserTransferWitness, buildSealedBrowserWitness } from "../sdk/typescript/src/browser-witness-flow.ts";
 
 const POOL = "0x00beb0a5d709d0f093952fd374dbbf3d0d21d550";
 const FACTS = {
@@ -280,6 +282,68 @@ test("wipe forgets every note and a rescan from the deploy block recovers them",
   assert.equal(await storage.get(`${noteStoreKeyPrefix(FACTS, ACCOUNT)}:notes`), undefined);
   await store.sync();
   assert.equal(store.balance(), 42n);
+});
+
+test("a scan recovers the deposit and transfer change the browser seals for its own account", async () => {
+  const owner = { spendingSecret: field(0x5eed), x25519PublicKey: OUR_KEY };
+  const facts = { ...FACTS, auditPublicKey: new Uint8Array(32).fill(9), auditKeyVersion: 1n, owner };
+  const user = "0xeD37fd0d6f0f69236e7472b36796e133d20ecc32";
+  const deposited = buildSealedBrowserWitness({
+    ...facts,
+    buildWitness: buildLiveDepositWitness,
+    witnessInput: { ...FACTS, user, publicAmount: 1_000_000 },
+    caseTag: new TextEncoder().encode("DEPOSIT"),
+  });
+  const depositOutput = { commitment: deposited.witness.note.commitment, envelope: deposited.recipientEnvelope.bytes };
+  const store = await open({ logs: [deposit(3, { output: depositOutput })] });
+  await store.sync();
+  assert.deepEqual(store.rejected(), []);
+  assert.equal(store.balance(), 1_000_000n);
+
+  const [note] = await store.take(1_000_000n, "send");
+  const sent = buildSealedBrowserTransferWitness({
+    ...facts,
+    buildWitness: buildLiveTransferWitness,
+    witnessInput: { user },
+    note: { value: Number(note.value), secret: note.spendingSecret, blinding: note.blinding, leafIndex: note.leafIndex, x25519: OUR_KEY },
+    sendAmount: 400_000,
+    recipientAddress: { ...FACTS, notePublicKey: notePublicKey(field(0x77)), x25519PublicKey: deriveEnvelopePublicKey(`0x${"22".repeat(32)}`) },
+    caseTag: new TextEncoder().encode("SEND"),
+  });
+  const circom = sent.witness.circom;
+  const hex = (value) => field(BigInt(value));
+  const rescanned = await open({
+    logs: [
+      deposit(3, { output: depositOutput }),
+      privateTransaction({
+        block: 4,
+        nullifiers: [note.nullifier, ZERO],
+        outputs: [
+          { commitment: hex(circom.outputCommitment0), envelope: sent.recipientEnvelope0.bytes },
+          { commitment: hex(circom.outputCommitment1), envelope: sent.recipientEnvelope1.bytes },
+        ],
+      }),
+    ],
+  });
+  await rescanned.sync();
+  assert.deepEqual(rescanned.rejected(), []);
+  assert.equal(rescanned.balance(), 600_000n);
+});
+
+test("sealing an own note fails closed when the witness owner is not the account", () => {
+  const owner = { spendingSecret: field(0x5eed), x25519PublicKey: OUR_KEY };
+  assert.throws(
+    () => buildSealedBrowserWitness({
+      ...FACTS,
+      auditPublicKey: new Uint8Array(32).fill(9),
+      auditKeyVersion: 1n,
+      owner,
+      buildWitness: (input) => buildLiveDepositWitness({ ...input, secret: field(0x99) }),
+      witnessInput: { ...FACTS, user: "0xeD37fd0d6f0f69236e7472b36796e133d20ecc32", publicAmount: 1 },
+      caseTag: new TextEncoder().encode("DEPOSIT"),
+    }),
+    /NOTE_OWNER_MISMATCH/,
+  );
 });
 
 test("the RPC log source reads from the deploy block in capped ranges", async () => {

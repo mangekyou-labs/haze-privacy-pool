@@ -1,14 +1,18 @@
 import { toHex } from "./abi.ts";
 import { encodeBrowserAuditRecord, type BrowserAuditFacts } from "./browser-audit.ts";
 import { generateBrowserSecrets, type BrowserSecrets } from "./browser-prover.ts";
-import { deriveEnvelopePublicKey, sealAuditRecord, sealRecipientNote, type SealedEnvelope } from "./envelope.ts";
+import { sealAuditRecord, sealRecipientNote, type SealedEnvelope } from "./envelope.ts";
 import { BN254_R, fieldToHex } from "./field.ts";
+import { notePublicKey } from "./note.ts";
 import { decodeHazeAddress, requireAddressBinding, type HazeAddress } from "./address.ts";
 import { SdkError } from "./errors.ts";
 type Witness = { circom: Record<string, any>; auditFacts: BrowserAuditFacts; actionReference: string; note: Record<string, any> | null; recipientNote?: Record<string, any> | null; membershipRoot: string; envelopes: Record<string, string> };
 type WitnessFactory = (input: Record<string, unknown>) => Witness;
 type PoolInput = { chainId: number; pool: string; poolVersion: string; applicationId: string };
 const NO_ENVELOPE: SealedEnvelope = { hash: `0x${"00".repeat(32)}`, bytes: "0x" };
+
+/** The account that owns the notes an operation creates for itself, so a scan can recover them. */
+export type NoteOwner = { spendingSecret: string; x25519PublicKey: string };
 
 function nonzeroField(bytes: Uint8Array) { return fieldToHex((BigInt(toHex(bytes)) % (BN254_R - 1n)) + 1n); }
 /** Witness values may be hex or decimal field strings; envelopes need 32-byte hex. */
@@ -32,24 +36,40 @@ function sealAudit(input: PoolInput & { auditPublicKey: Uint8Array; auditKeyVers
   });
 }
 
+/**
+ * Seal an output the operation's own account keeps (a deposit, swap output or transfer change).
+ * It carries the spending secret, so a scan can recover it without any local copy.
+ */
+function sealOwnNote(
+  input: PoolInput & { owner: NoteOwner },
+  outputIndex: number,
+  commitment: string,
+  ephemeralSeed: Uint8Array,
+  note: { value: bigint; blinding: string; notePublicKey: string; encryptionKeyHash: string },
+) {
+  if (note.notePublicKey.toLowerCase() !== notePublicKey(input.owner.spendingSecret).toLowerCase()) throw new Error("NOTE_OWNER_MISMATCH");
+  return sealRecipientNote({
+    ...poolFacts(input), outputIndex, commitment, recipientPublicKey: input.owner.x25519PublicKey, ephemeralSeed,
+    note: { ...note, applicationId: input.applicationId, poolVersion: input.poolVersion, commitment, spendingSecret: input.owner.spendingSecret },
+  });
+}
+
 /** Construct recipient and audit envelopes around canonical witness facts, entirely in the browser. */
 export function buildSealedBrowserWitness(input: {
   buildWitness: WitnessFactory; witnessInput: Record<string, unknown>; chainId: number; pool: string; poolVersion: string; applicationId: string;
-  auditPublicKey: Uint8Array; auditKeyVersion: bigint; caseTag: Uint8Array; browserCrypto?: Pick<Crypto, "getRandomValues">; secrets?: BrowserSecrets;
+  auditPublicKey: Uint8Array; auditKeyVersion: bigint; caseTag: Uint8Array; owner: NoteOwner; browserCrypto?: Pick<Crypto, "getRandomValues">; secrets?: BrowserSecrets;
 }) {
   const secrets = input.secrets ?? generateBrowserSecrets(input.browserCrypto);
-  const noteSecret = nonzeroField(secrets.noteSecret); const blinding = nonzeroField(secrets.blinding);
+  const blinding = nonzeroField(secrets.blinding);
   const actionReference = toHex(secrets.actionReference); const auditSalt = nonzeroField(secrets.auditSalt);
-  const x25519 = deriveEnvelopePublicKey(secrets.noteSecret);
-  const base = { ...input.witnessInput, secret: noteSecret, blinding, x25519, actionReference, auditSalt };
+  const { spendingSecret, x25519PublicKey: x25519 } = input.owner;
+  const base = { ...input.witnessInput, secret: spendingSecret, blinding, x25519, actionReference, auditSalt };
   const initial = input.buildWitness(base);
   const note = initial.note as Record<string, string | number>;
   const recipient = isZeroCommitment(String(initial.circom?.outputCommitment0 ?? ""))
     ? NO_ENVELOPE
-    : sealRecipientNote({
-      ...poolFacts(input), outputIndex: 0, commitment: hex32(note.commitment),
-      recipientPublicKey: x25519, ephemeralSeed: secrets.recipientHpkeSeed,
-      note: { value: BigInt(note.value), blinding, notePublicKey: hex32(note.npk), encryptionKeyHash: hex32(note.enc), applicationId: input.applicationId, poolVersion: input.poolVersion, commitment: hex32(note.commitment) },
+    : sealOwnNote(input, 0, hex32(note.commitment), secrets.recipientHpkeSeed, {
+      value: BigInt(note.value), blinding, notePublicKey: hex32(note.npk), encryptionKeyHash: hex32(note.enc),
     });
   const draft = input.buildWitness({ ...base, recipientEnvelope0: recipient });
   const audit = sealAudit(input, draft, secrets);
@@ -74,6 +94,7 @@ export function buildSealedBrowserTransferWitness(input: {
   auditPublicKey: Uint8Array;
   auditKeyVersion: bigint;
   caseTag: Uint8Array;
+  owner: NoteOwner;
   browserCrypto?: Pick<Crypto, "getRandomValues">;
   secrets?: BrowserSecrets;
   membershipLeaves?: Array<{ npk: string; enc: string }>;
@@ -102,9 +123,9 @@ export function buildSealedBrowserTransferWitness(input: {
   const auditSalt = nonzeroField(secrets.auditSalt);
   const recipientSecret = nonzeroField(secrets.recipientNoteSecret);
   const recipientBlinding = nonzeroField(secrets.recipientBlinding);
-  const changeSecret = nonzeroField(secrets.noteSecret);
+  const changeSecret = input.owner.spendingSecret;
   const changeBlinding = nonzeroField(secrets.blinding);
-  const changeX25519 = deriveEnvelopePublicKey(secrets.noteSecret);
+  const changeX25519 = input.owner.x25519PublicKey;
 
   const base = {
     ...input.witnessInput,
@@ -148,21 +169,11 @@ export function buildSealedBrowserTransferWitness(input: {
   const outCommitment1 = String(initial.circom?.outputCommitment1 ?? "");
   const recipientEnvelope1 = isZeroCommitment(outCommitment1)
     ? NO_ENVELOPE
-    : sealRecipientNote({
-        ...poolFacts(input),
-        outputIndex: 1,
-        commitment: hex32(outCommitment1),
-        recipientPublicKey: changeX25519,
-        ephemeralSeed: secrets.changeHpkeSeed,
-        note: {
-          value: BigInt(noteValue - sendAmount),
-          blinding: changeBlinding,
-          notePublicKey: hex32(initial.note?.npk),
-          encryptionKeyHash: hex32(initial.note?.enc),
-          applicationId: input.applicationId,
-          poolVersion: input.poolVersion,
-          commitment: hex32(outCommitment1),
-        },
+    : sealOwnNote(input, 1, hex32(outCommitment1), secrets.changeHpkeSeed, {
+        value: BigInt(noteValue - sendAmount),
+        blinding: changeBlinding,
+        notePublicKey: hex32(initial.note?.npk),
+        encryptionKeyHash: hex32(initial.note?.enc),
       });
 
   const draft = input.buildWitness({
