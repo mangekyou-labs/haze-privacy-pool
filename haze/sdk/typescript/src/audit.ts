@@ -1,9 +1,14 @@
-import { AUDIT_INFO, encodeEnvelope, envelopeHash, parseEnvelope, type Envelope } from "./envelope.ts";
+import {
+  decodeEnvelope,
+  deriveEnvelopePublicKey,
+  openAuditRecord as openAuditEnvelope,
+  sealAuditRecord as sealAuditEnvelope,
+  type Envelope,
+} from "./envelope.ts";
 import { SdkError } from "./errors.ts";
 import { bytes32Limbs, fieldFromAddress, fieldFromHex, fieldFromU128, fieldToHex, parseAddress, parseHex, toHex, u64be } from "./field.ts";
 import { domainField } from "./domain.ts";
 import { poseidon2Hash } from "./poseidon2.ts";
-import { openAuditEnvelope, sealAuditEnvelope } from "./hpke.ts";
 
 /** Development-only deterministic material used by local operator fixtures. */
 export const DEVELOPMENT_AUDIT_IKM = `0x${"52".repeat(32)}`;
@@ -395,25 +400,26 @@ export function sealAuditRecord(input: {
     actionReference: record.facts.actionReference,
   });
   const sealed = sealAuditEnvelope({
-    recipientIkm: input.recipientIkm,
-    senderSeed: input.senderSeed,
-    aad,
+    chainId: record.facts.chainId,
+    pool: record.facts.poolAddress,
+    poolVersion: record.facts.poolVersion,
+    applicationId: record.facts.applicationId,
+    keyVersion: BigInt(auditKeyVersion),
+    auditDataCommitment: commitment,
+    action: record.facts.action,
+    actionReference: record.facts.actionReference,
+    recipientPublicKey: deriveEnvelopePublicKey(input.recipientIkm),
+    ephemeralSeed: input.senderSeed,
     plaintext: encodeAuditRecord(record),
   });
-  const envelope: Envelope = {
-    purpose: "audit",
-    keyVersion: BigInt(auditKeyVersion),
-    encapsulatedKey: sealed.encapsulatedKey,
-    ciphertext: sealed.ciphertext,
-  };
   return {
     record,
     commitment,
     aad,
-    envelope,
+    envelope: decodeEnvelope(sealed.bytes),
     plaintext: toHex(encodeAuditRecord(record)),
-    bytes: toHex(encodeEnvelope(envelope)),
-    hash: envelopeHash(envelope),
+    bytes: sealed.bytes,
+    hash: sealed.hash,
   };
 }
 
@@ -423,17 +429,25 @@ export function openAuditRecord(input: {
   expectedCommitment?: string;
   aad?: string | Uint8Array;
 }): AuditRecord {
-  const envelope = input.envelope instanceof Uint8Array || typeof input.envelope === "string"
-    ? parseEnvelope(input.envelope)
-    : input.envelope;
-  if (envelope.purpose !== "audit") throw new SdkError("ENCODING_INVALID");
+  if (typeof input.envelope === "object" && !(input.envelope instanceof Uint8Array) && input.envelope.purpose !== "audit") {
+    throw new SdkError("ENCODING_INVALID");
+  }
   if (!input.aad) throw new SdkError("ENCODING_INVALID");
+  const aad = typeof input.aad === "string" ? parseHex(input.aad) : Buffer.from(input.aad);
+  if (aad.length !== 165) throw new SdkError("ENCODING_INVALID");
   const plaintext = openAuditEnvelope({
-    recipientIkm: input.recipientIkm,
-    encapsulatedKey: envelope.encapsulatedKey,
-    ciphertext: envelope.ciphertext,
-    aad: input.aad,
+    chainId: aad.readBigUInt64BE(0),
+    pool: toHex(aad.subarray(8, 28)),
+    poolVersion: toHex(aad.subarray(28, 60)),
+    applicationId: toHex(aad.subarray(60, 92)),
+    keyVersion: aad.readBigUInt64BE(92),
+    auditDataCommitment: toHex(aad.subarray(100, 132)),
+    action: aad[132],
+    actionReference: toHex(aad.subarray(133, 165)),
+    ikm: input.recipientIkm,
+    envelope: input.envelope,
   });
+  if (!plaintext) throw new SdkError("CIPHERTEXT_INVALID");
   const record = decodeAuditRecord(plaintext);
   if (input.expectedCommitment && auditDataCommitment(record.facts) !== input.expectedCommitment.toLowerCase()) {
     throw new SdkError("COMMITMENT_MISMATCH");

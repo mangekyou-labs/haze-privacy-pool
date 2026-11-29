@@ -4,7 +4,7 @@ import {
   auditAad,
   openAuditRecord,
 } from "../sdk/typescript/src/audit.ts";
-import { envelopeHash, parseEnvelope } from "../sdk/typescript/src/envelope.ts";
+import { decodeEnvelope, envelopeHash } from "../sdk/typescript/src/envelope.ts";
 import { parseHex, toHex } from "../sdk/typescript/src/field.ts";
 
 const PRIVATE_TRANSACTION_SIGNATURE =
@@ -116,7 +116,7 @@ function validateEvent(receipt, pool, applicationId, intent, auditHash, auditCom
   const eventAuditHash = bytes32(word(log.data, 12), "audit envelope hash");
   let actualHash;
   try {
-    actualHash = envelopeHash(parseEnvelope(auditCiphertext));
+    actualHash = envelopeHash(decodeEnvelope(auditCiphertext));
   } catch {
     coded("COMMITMENT_MISMATCH", "audit envelope is not a valid canonical envelope");
   }
@@ -182,7 +182,7 @@ export async function discloseLiveWithdrawal(input = {}) {
   const declaredRecord = parts.circuit.auditRecord;
   if (declaredRecord?.facts?.actionReference && !equal(declaredRecord.facts.actionReference, parts.actionReference)) coded("COMMITMENT_MISMATCH", "authorization action reference differs from audit record");
   if (typeof input.authorize !== "function" || !(await input.authorize({ applicationId, fields, actionReference: parts.actionReference }))) coded("UNAUTHORIZED", "disclosure authorization denied");
-  const envelope = parseEnvelope(parts.auditCiphertext);
+  const envelope = decodeEnvelope(parts.auditCiphertext);
   if (envelope.purpose !== "audit") coded("COMMITMENT_MISMATCH", "disclosure envelope is not an audit envelope");
   if (!input.keyManagement?.unwrapDataKey) coded("KEYS_MISSING", "production audit KMS is not configured");
   let ikm;

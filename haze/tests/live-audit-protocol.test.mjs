@@ -13,8 +13,7 @@ import {
   encodeAuditRecord,
   sealAuditRecord,
 } from "../sdk/typescript/src/audit.ts";
-import { openAuditEnvelope } from "../sdk/typescript/src/hpke.ts";
-import { parseEnvelope } from "../sdk/typescript/src/envelope.ts";
+import { decodeEnvelope, openAuditRecord as openAuditEnvelope } from "../sdk/typescript/src/envelope.ts";
 
 const HAZE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VECTOR_PATH = resolve(HAZE_ROOT, "circuits/vectors/v1/haze-protocol-v1.json");
@@ -31,6 +30,19 @@ function named(vectors, name) {
   return vectors.positive.find((vector) => vector.name === name);
 }
 
+function auditFacts(facts, keyVersion, commitment) {
+  return {
+    chainId: facts.chainId,
+    pool: facts.poolAddress,
+    poolVersion: facts.poolVersion,
+    applicationId: facts.applicationId,
+    keyVersion,
+    auditDataCommitment: commitment,
+    action: facts.action,
+    actionReference: facts.actionReference,
+  };
+}
+
 test("TypeScript audit CBOR and commitment match the Rust vector", () => {
   const vectors = loadVectors();
   const cbor = named(vectors, "audit_cbor_record");
@@ -43,10 +55,9 @@ test("TypeScript audit CBOR and commitment match the Rust vector", () => {
   assert.equal(record.facts.chainId, 43113);
   assert.equal(record.facts.publicAmount, 1_000_000);
   assert.equal(hex(openAuditEnvelope({
-    recipientIkm: hpke.recipient_ikm,
-    encapsulatedKey: hpke.encapsulated_key,
-    ciphertext: hpke.ciphertext,
-    aad: hpke.aad,
+    ...auditFacts(record.facts, 1, named(vectors, "audit_data_commitment").field),
+    ikm: hpke.recipient_ikm,
+    envelope: { purpose: "audit", keyVersion: 1n, encapsulatedKey: hpke.encapsulated_key, ciphertext: hpke.ciphertext },
   })), hpke.plaintext);
   assert.equal(
     hex(auditAad({
@@ -84,8 +95,13 @@ test("audit HPKE seal/open uses AUDIT_INFO and the canonical envelope", () => {
     senderSeed: DEVELOPMENT_AUDIT_SENDER_SEED,
     auditKeyVersion: 1,
   });
-  assert.equal(hex(openAuditEnvelope({ ...sealed.envelope, recipientIkm: DEVELOPMENT_AUDIT_IKM, aad })), cbor.bytes);
-  assert.equal(parseEnvelope(sealed.bytes).purpose, "audit");
+  assert.equal(hex(aad), hex(sealed.aad));
+  assert.equal(hex(openAuditEnvelope({
+    ...auditFacts(record.facts, 1, commitment),
+    ikm: DEVELOPMENT_AUDIT_IKM,
+    envelope: sealed.envelope,
+  })), cbor.bytes);
+  assert.equal(decodeEnvelope(sealed.bytes).purpose, "audit");
   assert.equal(sealed.hash.length, 66);
 });
 
@@ -115,26 +131,15 @@ test("audit record rejects non-canonical integers, unknown fields, and commitmen
 test("operator witness emits a decryptable audit envelope rather than a dummy ciphertext", async () => {
   const { buildFixtureDepositWitness } = await import("../dev/operator-circuit-witness.mjs");
   const witness = buildFixtureDepositWitness();
-  const envelope = parseEnvelope(witness.envelopes.auditCiphertext);
+  const envelope = decodeEnvelope(witness.envelopes.auditCiphertext);
   assert.equal(envelope.purpose, "audit");
   const record = decodeAuditRecord(witness.auditRecordBytes);
   assert.equal(auditDataCommitment(record.facts), witness.circom.auditDataCommitment);
-  const aad = auditAad({
-    chainId: record.facts.chainId,
-    pool: record.facts.poolAddress,
-    poolVersion: record.facts.poolVersion,
-    applicationId: record.facts.applicationId,
-    auditKeyVersion: envelope.keyVersion,
-    auditDataCommitment: witness.circom.auditDataCommitment,
-    action: record.facts.action,
-    actionReference: record.facts.actionReference,
-  });
   assert.equal(
     hex(openAuditEnvelope({
-      recipientIkm: DEVELOPMENT_AUDIT_IKM,
-      encapsulatedKey: envelope.encapsulatedKey,
-      ciphertext: envelope.ciphertext,
-      aad,
+      ...auditFacts(record.facts, envelope.keyVersion, witness.circom.auditDataCommitment),
+      ikm: DEVELOPMENT_AUDIT_IKM,
+      envelope,
     })),
     witness.auditRecordBytes,
   );

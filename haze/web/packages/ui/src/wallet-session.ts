@@ -168,6 +168,7 @@ type RecentOperationInput = {
     hash?: string;
     transactionHash?: string;
     action?: number;
+    amount?: number | bigint | string;
     timestamp?: number;
     finalityProvenance?: { confirmationCount?: number; inclusionBlock?: number };
     failureDetails?: { timestamp?: number };
@@ -235,7 +236,7 @@ export function recentOperationsFromVault(
             item.transaction.transactionHash !== "pending"
           ? item.transaction.transactionHash
           : undefined;
-    const amountRaw = item.note?.amount ?? item.note?.value ?? 0;
+    const amountRaw = item.transaction?.amount ?? item.note?.amount ?? item.note?.value ?? 0;
     const { receipt, receiptHref } = recentOperationReceipt(hash);
     const timestamp = recentOperationTimestamp(item);
     const date =

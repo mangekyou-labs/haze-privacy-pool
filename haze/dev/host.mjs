@@ -5,16 +5,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleStack } from "./stack.mjs";
 import { decodeHazeAddress } from "../sdk/typescript/src/address.ts";
-import { encodeEnvelope } from "../sdk/typescript/src/envelope.ts";
 import { intentStructHash } from "../sdk/typescript/src/eip712.ts";
 import { SdkError } from "../sdk/typescript/src/errors.ts";
 import { createGatekeeperClient } from "../sdk/typescript/src/gatekeeper.ts";
-import { recipientAad, sealRecipientNote } from "../sdk/typescript/src/hpke.ts";
 import { HAZE_PRODUCT_ID } from "../sdk/typescript/src/identity.ts";
 import { hashManifest } from "../sdk/typescript/src/manifest.ts";
-import { noteCommitment } from "../sdk/typescript/src/note.ts";
 import { createStaticQuoteAdapter } from "../sdk/typescript/src/quote.ts";
+import { memoryLogSource } from "../sdk/typescript/src/note-store.ts";
 import { deriveVaultAccount } from "../sdk/typescript/src/vault.ts";
+import { depositLog } from "./private-transaction-log.mjs";
 import { createDexApp, renderDexHtml } from "../apps/privacy-pool-dex/src/index.ts";
 import {
   authorizeRoute,
@@ -207,64 +206,6 @@ function createClock(start = 1_700_000_000) {
     advance(seconds) {
       now += seconds;
     },
-  };
-}
-
-function hex(bytes) {
-  return `0x${Buffer.from(bytes).toString("hex")}`;
-}
-
-function sealedEvent(account, applicationId = APP_A) {
-  const binding = fixtureBinding(applicationId);
-  const blinding = `0x${"00".repeat(31)}02`;
-  const value = 1_000_000n;
-  const commitment = noteCommitment({
-    ...binding,
-    value,
-    ownerNotePublicKey: account.notePublicKey,
-    ownerEncryptionKeyHash: account.encryptionKeyHash,
-    blinding,
-  });
-  const plaintext = {
-    value,
-    blinding,
-    notePublicKey: account.notePublicKey,
-    encryptionKeyHash: account.encryptionKeyHash,
-    applicationId: binding.applicationId,
-    poolVersion: binding.poolVersion,
-    commitment,
-  };
-  const aad = recipientAad({
-    ...binding,
-    outputIndex: 0,
-    outputCommitment: commitment,
-    envelopeVersion: 1,
-  });
-  const sealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"61".repeat(32)}`,
-    aad,
-    plaintext,
-  });
-  return {
-    chainId: binding.chainId,
-    pool: binding.pool,
-    poolVersion: binding.poolVersion,
-    applicationId: binding.applicationId,
-    outputIndex: 0,
-    commitment,
-    envelope: hex(
-      encodeEnvelope({
-        purpose: "recipient",
-        keyVersion: 0n,
-        encapsulatedKey: sealed.encapsulatedKey,
-        ciphertext: sealed.ciphertext,
-      }),
-    ),
-    blockNumber: 42,
-    finalized: true,
-    txHash: `0x${"ab".repeat(32)}`,
-    logIndex: 0,
   };
 }
 
@@ -498,7 +439,6 @@ function createLocalServices() {
     wallet: WALLET,
     signingKey: SIGNING_KEY,
   });
-  const event = sealedEvent(account);
   const clock = createClock();
   let pendingConnect = { address: WALLET, chainId: 43113 };
   const dex = createDexApp({
@@ -521,7 +461,7 @@ function createLocalServices() {
     policy: createPolicy(),
     finality: createFinality(),
     clock: clock.now.bind(clock),
-    noteEvents: [event],
+    noteSource: memoryLogSource([depositLog(account, binding)]),
   });
   const emergencyDex = createDexApp({
     ...binding,

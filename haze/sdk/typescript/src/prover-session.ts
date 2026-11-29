@@ -1,8 +1,9 @@
 import { hmac } from "@noble/hashes/hmac";
 import { sha256 } from "@noble/hashes/sha2";
 import { secp256k1 } from "@noble/curves/secp256k1";
-import { x25519 } from "@noble/curves/ed25519";
+import { deriveEnvelopePublicKey } from "./envelope.ts";
 import { keccak256 } from "./keccak.ts";
+import { recoverWallet } from "./sig.ts";
 import { ProverError, type DevelopmentProof, type WorkerOutbound } from "./prover-types.ts";
 export { ProverError, type DevelopmentProof, type ProverErrorCode } from "./prover-types.ts";
 
@@ -290,28 +291,8 @@ function deriveSpendingSecret(ikm: Buffer) {
   throw new ProverError("UNSUPPORTED_RECOVERY");
 }
 
-function hpkeX25519Public(ikm: Buffer) {
-  const suiteId = Buffer.concat([Buffer.from("KEM"), Buffer.from([0x00, 0x20])]);
-  const labeledIkm = Buffer.concat([Buffer.from("HPKE-v1"), suiteId, Buffer.from("dkp_prk"), ikm]);
-  const dkpPrk = extract(Buffer.alloc(0), labeledIkm);
-  const labeledInfo = Buffer.concat([
-    Buffer.from([0x00, 0x20]),
-    Buffer.from("HPKE-v1"),
-    suiteId,
-    Buffer.from("sk"),
-  ]);
-  const sk = expand(dkpPrk, labeledInfo, 32);
-  return Buffer.from(x25519.getPublicKey(sk));
-}
-
-function recoverWallet(digest: Uint8Array, normalized: Uint8Array) {
-  const recovered = secp256k1.Signature.fromCompact(normalized.subarray(0, 64))
-    .addRecoveryBit(normalized[64])
-    .recoverPublicKey(digest)
-    .toRawBytes(false);
-  const address = keccak256(recovered.subarray(1)).subarray(12);
-  return toHex(address);
-}
+/** Recover the Ethereum address that produced a 65-byte recoverable secp256k1 signature. */
+export { recoverWallet } from "./sig.ts";
 
 function signNormalized(signingKey: Uint8Array, digest: Uint8Array) {
   const signed = secp256k1.sign(digest, signingKey, { prehash: false });
@@ -345,7 +326,7 @@ export function deriveShieldedAccount(request: ShieldedAccountRequest): Shielded
     wallet: request.wallet.toLowerCase(),
     spendingSecret: spending.spendingSecret,
     spendingCounter: spending.spendingCounter,
-    x25519PublicKey: toHex(hpkeX25519Public(x25519Secret)),
+    x25519PublicKey: deriveEnvelopePublicKey(x25519Secret),
     x25519Secret: toHex(x25519Secret),
     localVaultKey: toHex(deriveLabeled(ikm, LOCAL_VAULT_LABEL, 0)),
     membershipBlinding: toHex(deriveLabeled(ikm, MEMBERSHIP_BLINDING_LABEL, 0)),
@@ -403,7 +384,7 @@ export function deriveShieldedAccountFromSignature(
     wallet: request.wallet.toLowerCase(),
     spendingSecret: spending.spendingSecret,
     spendingCounter: spending.spendingCounter,
-    x25519PublicKey: toHex(hpkeX25519Public(x25519Secret)),
+    x25519PublicKey: deriveEnvelopePublicKey(x25519Secret),
     x25519Secret: toHex(x25519Secret),
     localVaultKey: toHex(deriveLabeled(ikm, LOCAL_VAULT_LABEL, 0)),
     membershipBlinding: toHex(deriveLabeled(ikm, MEMBERSHIP_BLINDING_LABEL, 0)),

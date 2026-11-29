@@ -9,7 +9,7 @@ import { writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { deriveBrowserX25519PublicKey } from "../sdk/typescript/src/browser-crypto.ts";
+import { deriveEnvelopePublicKey } from "../sdk/typescript/src/envelope.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -25,7 +25,7 @@ export function generateAuditKeypair({ outPath }) {
     if (error?.code === "EEXIST") throw new Error(`${target} already exists; refusing to overwrite`);
     throw error;
   }
-  const publicKey = `0x${Buffer.from(deriveBrowserX25519PublicKey(ikm)).toString("hex")}`;
+  const publicKey = deriveEnvelopePublicKey(ikm);
   ikm.fill(0);
   return { publicKey };
 }

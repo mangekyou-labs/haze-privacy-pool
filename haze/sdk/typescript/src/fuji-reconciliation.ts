@@ -1,8 +1,4 @@
 import { keccak_256 } from "@noble/hashes/sha3";
-import { concatBytes, hexToBuf } from "./abi.ts";
-import { decodeBrowserEnvelope, deriveBrowserX25519PublicKey, openBrowserHpke, parseBrowserRecipientPlaintext } from "./browser-crypto.ts";
-import { u64be } from "./field.ts";
-import { encryptionKeyHash, noteCommitment, nullifier } from "./note.ts";
 
 const PRIVATE_TRANSACTION_SIGNATURE = "PrivateTransaction(bytes32,uint8,address,uint64,uint64,uint256,uint256,uint256,uint256,uint256,uint64,address,bytes32,bytes32,uint256,bytes32,bytes,bytes,bytes)";
 
@@ -95,6 +91,8 @@ export type DecodedPrivateTransaction = {
   publicRecipient: string;
   auditDataCommitment: string;
   auditCiphertextHash: string;
+  recipientCiphertext0?: string;
+  recipientCiphertext1?: string;
 };
 
 export type FujiTransactionEvidence = {
@@ -217,6 +215,17 @@ function dataWords(data: string): string[] {
   return hex.match(/.{64}/g)?.map((word) => `0x${word.toLowerCase()}`) ?? [];
 }
 
+/** ABI `bytes` argument whose offset sits at `wordIndex`; undefined when out of bounds. */
+function dynamicBytes(data: string, wordIndex: number): string | undefined {
+  const hex = data.replace(/^0x/, "");
+  if (hex.length < (wordIndex + 1) * 64) return undefined;
+  const start = Number(BigInt(`0x${hex.slice(wordIndex * 64, (wordIndex + 1) * 64)}`)) * 2;
+  if (!Number.isSafeInteger(start) || hex.length < start + 64) return undefined;
+  const length = Number(BigInt(`0x${hex.slice(start, start + 64)}`)) * 2;
+  if (!Number.isSafeInteger(length) || hex.length < start + 64 + length) return undefined;
+  return `0x${hex.slice(start + 64, start + 64 + length).toLowerCase()}`;
+}
+
 export function decodePrivateTransaction(log: FujiLog): DecodedPrivateTransaction | undefined {
   if (log.topics.length < 4 || log.topics[0].toLowerCase() !== PRIVATE_TRANSACTION_TOPIC) return undefined;
   const words = dataWords(log.data);
@@ -237,6 +246,8 @@ export function decodePrivateTransaction(log: FujiLog): DecodedPrivateTransactio
     publicRecipient: `0x${words[8].slice(-40)}`,
     auditDataCommitment: words[11],
     auditCiphertextHash: words[12],
+    recipientCiphertext0: dynamicBytes(log.data, 13),
+    recipientCiphertext1: dynamicBytes(log.data, 14),
   };
 }
 
@@ -386,137 +397,4 @@ export async function recoverFujiOperation(input: FujiOperationBinding & {
     }
   }
   return reconcileFujiOperation({ ...input, receipt });
-}
-
-export type RecoveredSpendableNote = {
-  action: FujiAction;
-  commitment: string;
-  nullifier: string;
-  value: number;
-  secret: string;
-  blinding: string;
-  npk: string;
-  enc: string;
-  x25519: string;
-  leafIndex: number;
-  spendable: boolean;
-  transactionHash?: string;
-};
-
-export function extractLogEnvelope(dataHex: string, wordIndex: number) {
-  try {
-    const raw = dataHex.replace(/^0x/, "");
-    if (raw.length < 16 * 64) return undefined;
-    const offsetHex = raw.slice(wordIndex * 64, (wordIndex + 1) * 64);
-    const byteOffset = Number(BigInt(`0x${offsetHex}`));
-    const charOffset = byteOffset * 2;
-    if (raw.length < charOffset + 64) return undefined;
-    const lenHex = raw.slice(charOffset, charOffset + 64);
-    const byteLength = Number(BigInt(`0x${lenHex}`));
-    const dataSlice = raw.slice(charOffset + 64, charOffset + 64 + byteLength * 2);
-    if (byteLength === 0 || dataSlice.length < byteLength * 2) return undefined;
-    return decodeBrowserEnvelope(hexToBuf(`0x${dataSlice}`));
-  } catch {
-    return undefined;
-  }
-}
-
-export function recoverSpendableNotesFromLogs(input: {
-  chainId: number;
-  pool: string;
-  poolVersion: string;
-  applicationId: string;
-  recipientIkm: Uint8Array;
-  logs: FujiLog[];
-}): RecoveredSpendableNote[] {
-  const notes: RecoveredSpendableNote[] = [];
-  const seen = new Set<string>();
-  const spent = new Set<string>();
-  for (const log of input.logs) {
-    const event = decodePrivateTransaction(log);
-    if (!event) continue;
-    for (const candidate of [event.inputNullifier0, event.inputNullifier1]) {
-      if (candidate && BigInt(candidate) !== 0n) spent.add(normalizedWord(candidate));
-    }
-  }
-  let leafIndex = 0;
-  const info = new TextEncoder().encode("haze/avalanche/v1/recipient-note");
-  for (const log of input.logs) {
-    const event = decodePrivateTransaction(log);
-    if (!event) continue;
-    const action = event.action;
-    if (action !== 1 && action !== 2 && action !== 3 && action !== 4) continue;
-    const outs = [
-      { commitment: event.outputCommitment0, envelope: extractLogEnvelope(log.data, 13), index: 0 },
-      { commitment: event.outputCommitment1, envelope: extractLogEnvelope(log.data, 14), index: 1 },
-    ];
-    for (const out of outs) {
-      if (!out.commitment || BigInt(out.commitment) === 0n) continue;
-      const curLeafIndex = leafIndex;
-      leafIndex += 1;
-      if (!out.envelope || out.envelope.ciphertext.length === 0) continue;
-      try {
-        const aad = concatBytes(
-          u64be(input.chainId),
-          hexToBuf(input.pool),
-          hexToBuf(input.poolVersion),
-          hexToBuf(input.applicationId),
-          Uint8Array.of(out.index),
-          hexToBuf(out.commitment),
-          Uint8Array.of(1),
-        );
-        const opened = openBrowserHpke({
-          recipientIkm: input.recipientIkm,
-          encapsulatedKey: out.envelope.encapsulatedKey,
-          ciphertext: out.envelope.ciphertext,
-          info,
-          aad,
-        });
-        const plaintext = parseBrowserRecipientPlaintext(opened);
-        if (!plaintext.spendingSecret) continue;
-        const cm = noteCommitment({
-          chainId: input.chainId,
-          pool: input.pool,
-          poolVersion: input.poolVersion,
-          applicationId: input.applicationId,
-          value: plaintext.value,
-          ownerNotePublicKey: plaintext.notePublicKey,
-          ownerEncryptionKeyHash: plaintext.encryptionKeyHash,
-          blinding: plaintext.blinding,
-        });
-        if (cm.toLowerCase() !== out.commitment.toLowerCase()) continue;
-        const key = cm.toLowerCase();
-        if (seen.has(key)) continue;
-        const spentNullifier = nullifier({
-          chainId: input.chainId,
-          pool: input.pool,
-          poolVersion: input.poolVersion,
-          applicationId: input.applicationId,
-          commitment: cm,
-          leafIndex: curLeafIndex,
-          spendingSecret: plaintext.spendingSecret,
-        });
-        if (spent.has(normalizedWord(spentNullifier))) continue;
-        seen.add(key);
-        const ownerX25519 = toHex(deriveBrowserX25519PublicKey(input.recipientIkm));
-        notes.push({
-          action,
-          commitment: cm,
-          nullifier: spentNullifier,
-          value: Number(plaintext.value),
-          secret: plaintext.spendingSecret,
-          blinding: plaintext.blinding,
-          npk: plaintext.notePublicKey,
-          enc: plaintext.encryptionKeyHash,
-          x25519: ownerX25519,
-          leafIndex: curLeafIndex,
-          spendable: encryptionKeyHash(ownerX25519).toLowerCase() === plaintext.encryptionKeyHash.toLowerCase(),
-          transactionHash: log.transactionHash,
-        });
-      } catch {
-        // Envelope is not for this wallet.
-      }
-    }
-  }
-  return notes;
 }

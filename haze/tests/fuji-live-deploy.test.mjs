@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import {
   planLiveFujiDeposit,
   planLiveFujiPairingDeploy,
   planLiveFujiPoseidonDeploy,
+  readPoolDeployBlock,
   recordLiveDeposit,
   writeLiveOverlay,
 } from "../dev/fuji-live-deploy.mjs";
@@ -121,6 +122,55 @@ test("live overlay writes addresses without flipping committed Fuji or mainnet p
     assert.equal(fuji.spend_prove, "KEYS_MISSING");
     assert.equal(mainnet.broadcast, false);
     assert.notEqual(mainnet.authorized, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("live overlay keeps the pool deploy block", () => {
+  const dir = mkdtempSync(join(tmpdir(), "haze-fuji-live-"));
+  try {
+    const overlay = writeLiveOverlay({
+      overlayPath: join(dir, "fuji-v1.live.json"),
+      poolDeployBlock: 57836910,
+      addresses: {
+        HazePool: "0x1111111111111111111111111111111111111111",
+        HazeSpendVerifier: "0x2222222222222222222222222222222222222222",
+        SwapAndShieldRouter: "0x3333333333333333333333333333333333333333",
+        EmergencyExit: "0x4444444444444444444444444444444444444444",
+        HazeAccess: "0x5555555555555555555555555555555555555555",
+        ApplicationRegistry: "0x6666666666666666666666666666666666666666",
+        PolicyRegistry: "0x7777777777777777777777777777777777777777",
+        VersionRegistry: "0x8888888888888888888888888888888888888888",
+      },
+    });
+    assert.equal(overlay.poolDeployBlock, 57836910);
+    assert.equal(JSON.parse(readFileSync(join(dir, "fuji-v1.live.json"), "utf8")).poolDeployBlock, 57836910);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pool deploy block comes from the pool's creation receipt in the forge broadcast log", () => {
+  const dir = mkdtempSync(join(tmpdir(), "haze-fuji-live-"));
+  const logPath = join(dir, "run-latest.json");
+  const pool = "0x00BEB0A5D709d0F093952fD374Dbbf3d0d21d550";
+  try {
+    writeFileSync(
+      logPath,
+      JSON.stringify({
+        receipts: [
+          { contractAddress: "0x1111111111111111111111111111111111111111", blockNumber: "0x10", status: "0x1" },
+          { contractAddress: pool.toLowerCase(), blockNumber: "0x372856e", status: "0x1" },
+        ],
+      }),
+    );
+    assert.equal(readPoolDeployBlock(pool, logPath), 57836910);
+    writeFileSync(
+      logPath,
+      JSON.stringify({ receipts: [{ contractAddress: pool, blockNumber: "0x372856e", status: "0x0" }] }),
+    );
+    assert.throws(() => readPoolDeployBlock(pool, logPath), /no successful creation receipt/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -5,16 +5,15 @@ import { fileURLToPath } from "node:url";
 import { assembleStack } from "./stack.mjs";
 import { decodeHazeAddress } from "../sdk/typescript/src/address.ts";
 import { EMERGENCY_EXIT_COOLDOWN } from "../sdk/typescript/src/emergency.ts";
-import { encodeEnvelope } from "../sdk/typescript/src/envelope.ts";
 import { intentStructHash } from "../sdk/typescript/src/eip712.ts";
 import { SdkError } from "../sdk/typescript/src/errors.ts";
 import { createGatekeeperClient } from "../sdk/typescript/src/gatekeeper.ts";
-import { recipientAad, sealRecipientNote } from "../sdk/typescript/src/hpke.ts";
 import { HAZE_PRODUCT_ID } from "../sdk/typescript/src/identity.ts";
 import { hashManifest } from "../sdk/typescript/src/manifest.ts";
-import { noteCommitment } from "../sdk/typescript/src/note.ts";
 import { createStaticQuoteAdapter, createUnavailableQuoteAdapter } from "../sdk/typescript/src/quote.ts";
+import { memoryLogSource } from "../sdk/typescript/src/note-store.ts";
 import { deriveVaultAccount } from "../sdk/typescript/src/vault.ts";
+import { depositLog } from "./private-transaction-log.mjs";
 import { createDexApp } from "../apps/privacy-pool-dex/src/index.ts";
 import {
   authorizeApi,
@@ -189,64 +188,6 @@ function createConnector() {
   };
 }
 
-function hex(bytes) {
-  return `0x${Buffer.from(bytes).toString("hex")}`;
-}
-
-function sealedEvent(account, applicationId = APP_A) {
-  const binding = fixtureBinding(applicationId);
-  const blinding = `0x${"00".repeat(31)}02`;
-  const value = 1_000_000n;
-  const commitment = noteCommitment({
-    ...binding,
-    value,
-    ownerNotePublicKey: account.notePublicKey,
-    ownerEncryptionKeyHash: account.encryptionKeyHash,
-    blinding,
-  });
-  const plaintext = {
-    value,
-    blinding,
-    notePublicKey: account.notePublicKey,
-    encryptionKeyHash: account.encryptionKeyHash,
-    applicationId: binding.applicationId,
-    poolVersion: binding.poolVersion,
-    commitment,
-  };
-  const aad = recipientAad({
-    ...binding,
-    outputIndex: 0,
-    outputCommitment: commitment,
-    envelopeVersion: 1,
-  });
-  const sealed = sealRecipientNote({
-    recipientIkm: account.x25519Secret,
-    senderSeed: `0x${"61".repeat(32)}`,
-    aad,
-    plaintext,
-  });
-  return {
-    chainId: binding.chainId,
-    pool: binding.pool,
-    poolVersion: binding.poolVersion,
-    applicationId: binding.applicationId,
-    outputIndex: 0,
-    commitment,
-    envelope: hex(
-      encodeEnvelope({
-        purpose: "recipient",
-        keyVersion: 0n,
-        encapsulatedKey: sealed.encapsulatedKey,
-        ciphertext: sealed.ciphertext,
-      }),
-    ),
-    blockNumber: 42,
-    finalized: true,
-    txHash: `0x${"ab".repeat(32)}`,
-    logIndex: 0,
-  };
-}
-
 function createApp(overrides = {}) {
   const binding = fixtureBinding(overrides.applicationId ?? APP_A);
   const clock = overrides.clock ?? createClock();
@@ -262,7 +203,7 @@ function createApp(overrides = {}) {
       policy: overrides.policy ?? createPolicy(),
       finality: overrides.finality ?? createFinality(),
       clock: clock.now.bind(clock),
-      noteEvents: overrides.noteEvents ?? [],
+      noteSource: overrides.noteSource,
     }),
   };
 }
@@ -362,9 +303,8 @@ async function e2e03() {
     wallet: WALLET,
     signingKey: SIGNING_KEY,
   });
-  const event = sealedEvent(recipientAccount);
   const sender = createApp();
-  const recipient = createApp({ noteEvents: [event] });
+  const recipient = createApp({ noteSource: memoryLogSource([depositLog(recipientAccount, fixtureBinding())]) });
   await sender.app.connect();
   await recipient.app.connect();
   sender.app.navigate("/send");
@@ -381,8 +321,8 @@ async function e2e03() {
   });
   expect(sent.phase === "finalized", "FINALITY");
   await recipient.app.recover();
-  expect(recipient.app.notes().some((note) => note.commitment === event.commitment), "RECIPIENT_NOTE");
-  expect(sender.app.notes().every((note) => note.commitment !== event.commitment), "SENDER_BLIND");
+  expect(recipient.app.notes().some((note) => note.visibility === "private" && note.value === 1_000_000n), "RECIPIENT_NOTE");
+  expect(sender.app.notes().length === 0, "SENDER_BLIND");
 }
 
 async function e2e04() {
@@ -641,15 +581,14 @@ async function e2e10() {
     wallet: WALLET,
     signingKey: SIGNING_KEY,
   });
-  const event = sealedEvent(account);
-  const { app } = createApp({ noteEvents: [event] });
+  const { app } = createApp({ noteSource: memoryLogSource([depositLog(account, fixtureBinding())]) });
   await app.connect();
   await app.recover();
   expect(app.notes().length === 1, "RECOVERED");
   await app.wipe();
   expect(app.notes().length === 0, "WIPED");
   await app.recover();
-  expect(app.notes().length === 1 && app.notes()[0].commitment === event.commitment, "REPLAY");
+  expect(app.notes().length === 1 && app.notes()[0].value === 1_000_000n, "REPLAY");
 }
 
 async function e2e11() {

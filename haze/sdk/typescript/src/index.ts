@@ -46,16 +46,31 @@ export {
   requireAddressBinding,
 } from "./address.ts";
 export type { HazeAddress } from "./address.ts";
-export { encodeEnvelope, envelopeHash, parseEnvelope } from "./envelope.ts";
-export type { Envelope, EnvelopePurpose } from "./envelope.ts";
 export {
-  deriveX25519KeyPair,
+  decodeEnvelope,
+  deriveEnvelopePublicKey,
+  encodeEnvelope,
+  envelopeHash,
+  openAuditRecord as openAuditEnvelope,
   openRecipientNote,
-  parseRecipientPlaintext,
-  recipientAad,
+  sealAuditRecord as sealAuditEnvelope,
   sealRecipientNote,
-} from "./hpke.ts";
-export type { RecipientPlaintext } from "./hpke.ts";
+} from "./envelope.ts";
+export type { Envelope, EnvelopePurpose, RecipientPlaintext, SealedEnvelope } from "./envelope.ts";
+export { createNoteStore, memoryLogSource, noteStoreKeyPrefix, rpcLogSource, snapshotLogSource } from "./note-store.ts";
+export type { NoteStore, OwnedNote, PoolLogSource, RejectedNote, ScanState, TreeLeaf } from "./note-store.ts";
+export {
+  DEVELOPMENT_AUDIT_IKM,
+  DEVELOPMENT_AUDIT_KEY_VERSION,
+  DEVELOPMENT_AUDIT_SENDER_SEED,
+  auditAad,
+  auditDataCommitment,
+  decodeAuditRecord,
+  encodeAuditRecord,
+  openAuditRecord,
+  sealAuditRecord,
+} from "./audit.ts";
+export type { AuditCommitmentInput, AuditRecord } from "./audit.ts";
 export { encryptionKeyHash, noteCommitment, notePublicKey, nullifier } from "./note.ts";
 export {
   applicationMember,
@@ -72,8 +87,8 @@ export {
   parentNode,
   rootFromPath,
 } from "./merkle.ts";
-export { createLocalVault, createMemoryStore, deriveVaultAccount } from "./vault.ts";
-export type { NoteEvent, VaultAccount, VaultBinding, VaultNote } from "./vault.ts";
+export { deriveVaultAccount } from "./vault.ts";
+export type { VaultAccount } from "./vault.ts";
 
 export type {
   ChainRpc,
@@ -141,16 +156,6 @@ export {
   loadFujiProvingArtifacts,
   selectCircuitArtifact,
 } from "./browser-prover.ts";
-export {
-  browserAuditAad,
-  decodeBrowserEnvelope,
-  encodeBrowserEnvelope,
-  openBrowserHpke,
-  sealBrowserHpke,
-  sealBrowserHpkeToPublicKey,
-  deriveBrowserX25519PublicKey,
-} from "./browser-crypto.ts";
-export type { BrowserEnvelope } from "./browser-crypto.ts";
 export { encodeBrowserAuditRecord } from "./browser-audit.ts";
 export type { BrowserAuditFacts } from "./browser-audit.ts";
 export {
@@ -158,7 +163,6 @@ export {
   createIndexedDbOperationStore,
   createMemoryIndexedDb,
   deriveBrowserVaultKey,
-  isConfirmedSpendableInput,
 } from "./browser-operation-vault.ts";
 export type {
   BrowserOperation,
@@ -172,7 +176,6 @@ export {
   decodePrivateTransaction,
   reconcileFujiOperation,
   recoverFujiOperation,
-  recoverSpendableNotesFromLogs,
 } from "./fuji-reconciliation.ts";
 export type { FujiLog, FujiReceipt, FujiRpc } from "./fuji-reconciliation.ts";
 export { DEFAULT_HAZE_AUDIT_PUBLIC_KEY, DEFAULT_HAZE_DISCLOSURE_ORIGIN, planFujiWithdrawalDisclosure, requestFujiDisclosure } from "./render-disclosure.ts";

@@ -128,12 +128,12 @@ test("hosted wipe then recover restores the same spendable note", async () => {
     await json(host, "/api/connect", { address: WALLET, chainId: 43113 });
     const recovered = await json(host, "/api/recover", {});
     assert.equal(recovered.body.notes.length, 1);
-    const commitment = recovered.body.notes[0].commitment;
+    const value = recovered.body.notes[0].value;
     await json(host, "/api/wipe", {});
     const wiped = await json(host, "/api/state", undefined, "GET");
     assert.equal(wiped.body.notes.length, 0);
     const again = await json(host, "/api/recover", {});
-    assert.equal(again.body.notes[0].commitment, commitment);
+    assert.equal(again.body.notes[0].value, value);
   });
 });
 
