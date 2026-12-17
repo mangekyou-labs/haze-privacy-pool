@@ -29,17 +29,15 @@ import {
   buildLiveTransferWitness,
   buildLiveWithdrawWitness,
 } from "../dev/operator-circuit-witness.mjs";
-import { toHex } from "../sdk/typescript/src/abi.ts";
 import { encodeHazeAddress } from "../sdk/typescript/src/address.ts";
-import { deriveBrowserX25519PublicKey } from "../sdk/typescript/src/browser-crypto.ts";
 import { ROUTER_SELECTORS } from "../sdk/typescript/src/bindings.ts";
-import { parseEnvelope } from "../sdk/typescript/src/envelope.ts";
-import { openRecipientNote, parseRecipientPlaintext, recipientAad } from "../sdk/typescript/src/hpke.ts";
-import { parseHex } from "../sdk/typescript/src/field.ts";
+import { decodeEnvelope, deriveEnvelopePublicKey, openRecipientNote } from "../sdk/typescript/src/envelope.ts";
 import { noteCommitment, notePublicKey } from "../sdk/typescript/src/note.ts";
 import { deriveShieldedAccount } from "../sdk/typescript/src/prover.ts";
 
 const HAZE = resolve(import.meta.dirname, "..");
+/** The account that keeps its own deposit and change notes in the witness tests. */
+const OWNER = { spendingSecret: `0x${"00".repeat(31)}0b`, x25519PublicKey: deriveEnvelopePublicKey(new Uint8Array(32).fill(3)) };
 
 test("extractFujiRpcError preserves a nested MetaMask revert reason", () => {
   const nested = {
@@ -102,35 +100,25 @@ test("the browser flow exposes transaction state and never disclosure state on u
   assert.match(client, /markSubmittedBeforeBroadcast/);
 });
 
-test("the deployed client recovers spendable notes from chain and seals Shield to the wallet x25519 key", () => {
+test("the deployed client spends from the Note store and seals outputs to the account", () => {
   const client = source("web/apps/haze/app/[route]/fuji-browser-client.tsx");
-  assert.match(client, /recoverSpendableNotesFromLogs/);
-  assert.match(client, /recipientPublicKey/);
+  assert.match(client, /import type \{ NoteStore, OwnedNote \} from "[^"]*note-store\.ts"/);
+  assert.match(client, /takeOneNote\(noteStore,/);
+  assert.match(client, /await syncNotes\(\)/);
+  assert.match(client, /\bowner,/);
   assert.match(client, /data-spendable-note-count/);
-});
-
-test("the deployed client persists recovered notes as confirmed and surfaces recover errors", () => {
-  const client = source("web/apps/haze/app/[route]/fuji-browser-client.tsx");
-  assert.match(client, /persistRecoveredSpendableNotes/);
-  assert.match(client, /x25519:\s*account\.x25519PublicKey/);
-  assert.doesNotMatch(client, /transition\(opId,\s*"confirmed"/);
-  assert.doesNotMatch(client, /Ignore log scan errors/);
+  assert.match(client, /data-spendable-shield-note-count/);
   assert.match(client, /membershipStore\.current\?\.add/);
+  assert.doesNotMatch(client, /Ignore log scan errors/);
 });
 
-test("executeSpendWorkflow and spendableNotes share the confirmed spendable input predicate", () => {
+test("the deployed client has no second note source beside the Note store", () => {
   const client = source("web/apps/haze/app/[route]/fuji-browser-client.tsx");
   const vaultSource = source("sdk/typescript/src/browser-operation-vault.ts");
-  const executeStart = client.indexOf("const executeSpendWorkflow");
-  const migrateStart = client.indexOf("const migratePool", executeStart);
-  const executeBody = client.slice(executeStart, migrateStart);
-
-  assert.match(client, /import\s*\{[^}]*isConfirmedSpendableInput[^}]*\}\s*from\s*["'][^"']*browser-operation-vault\.ts["']/s);
-  assert.match(executeBody, /findLast\(isConfirmedSpendableInput\)/);
-  assert.doesNotMatch(executeBody, /findLast\(\(item\)\s*=>\s*item\.kind\s*===\s*["']deposit["']/);
-  assert.match(client, /const spendableNotes\s*=\s*vaultNotes\.filter\(isConfirmedSpendableInput\)/);
-  assert.match(vaultSource, /isConfirmedSpendableInput[\s\S]*item\.kind\s*===\s*["']deposit["'][\s\S]*item\.kind\s*===\s*["']transfer["']/);
-  assert.doesNotMatch(vaultSource, /isConfirmedSpendableInput[\s\S]{0,300}item\.kind\s*===\s*["']swap["']/);
+  for (const removed of [/recoverSpendableNotesFromLogs/, /persistRecoveredSpendableNotes/, /isConfirmedSpendableInput/, /consumeConfirmedNote/, /recipientPublicKey/, /ownerPublicKey/]) {
+    assert.doesNotMatch(client, removed);
+  }
+  assert.doesNotMatch(vaultSource, /isConfirmedSpendableInput|consumeConfirmedNote|persistRecoveredSpendableNotes/);
 });
 
 test("the deployed client POSTs the union of stored and current in/out membership leaves", () => {
@@ -141,7 +129,7 @@ test("the deployed client POSTs the union of stored and current in/out membershi
 
 test("browser Send codecs do not call Node Buffer.readBigUInt64BE", () => {
   assert.doesNotMatch(source("sdk/typescript/src/address.ts"), /readBigUInt64BE/);
-  assert.doesNotMatch(source("sdk/typescript/src/hpke.ts"), /readBigUInt64BE/);
+  assert.doesNotMatch(source("sdk/typescript/src/envelope.ts"), /readBigUInt64BE/);
 });
 
 test("membership update waits for success and binds the refetched policy version", async () => {
@@ -320,11 +308,11 @@ test("ensureFujiMembershipRoot throws MEMBERSHIP_RELAYER_UNAVAILABLE when consum
     /MEMBERSHIP_RELAYER_UNAVAILABLE/,
   );
 });
-test("each browser operation generates eight independent random values", () => {
+test("each browser operation generates nine independent random values", () => {
   let value = 0;
   const secrets = generateBrowserSecrets({ getRandomValues(bytes) { bytes.fill(++value); return bytes; } });
-  assert.deepEqual(Object.keys(secrets), ["noteSecret", "blinding", "actionReference", "auditSalt", "recipientHpkeSeed", "auditHpkeSeed", "recipientNoteSecret", "recipientBlinding"]);
-  assert.equal(new Set(Object.values(secrets).map((bytes) => bytes[0])).size, 8);
+  assert.deepEqual(Object.keys(secrets), ["noteSecret", "blinding", "actionReference", "auditSalt", "recipientNoteSecret", "recipientBlinding", "recipientHpkeSeed", "changeHpkeSeed", "auditHpkeSeed"]);
+  assert.equal(new Set(Object.values(secrets).map((bytes) => bytes[0])).size, 9);
 });
 
 test("browser witness seals real recipient and canonical audit envelopes with one action reference", () => {
@@ -337,6 +325,7 @@ test("browser witness seals real recipient and canonical audit envelopes with on
     poolVersion: `0x${"00".repeat(30)}b001`, applicationId: `0x${"00".repeat(30)}0a11`,
     auditPublicKey: Uint8Array.from("2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04".match(/../g), (byte) => Number.parseInt(byte, 16)),
     auditKeyVersion: 1n, caseTag: new TextEncoder().encode("D7-BROWSER"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
   assert.equal(result.witness.actionReference, result.witness.auditFacts.actionReference);
@@ -355,6 +344,7 @@ test("browser witness seals withdrawal without output notes", () => {
     poolVersion: `0x${"00".repeat(30)}b001`, applicationId: `0x${"00".repeat(30)}0a11`,
     auditPublicKey: Uint8Array.from("2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04".match(/../g), (byte) => Number.parseInt(byte, 16)),
     auditKeyVersion: 1n, caseTag: new TextEncoder().encode("D7-DEPOSIT"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
 
@@ -379,6 +369,7 @@ test("browser witness seals withdrawal without output notes", () => {
     auditPublicKey: Uint8Array.from("2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04".match(/../g), (byte) => Number.parseInt(byte, 16)),
     auditKeyVersion: 1n,
     caseTag: new TextEncoder().encode("D7-WITHDRAWAL"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
 
@@ -406,6 +397,7 @@ test("browser transfer seals envelope opened by recipient and computes matching 
     auditPublicKey: AUDIT_PK,
     auditKeyVersion: 1n,
     caseTag: new TextEncoder().encode("D7-DEPOSIT"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
 
@@ -425,8 +417,6 @@ test("browser transfer seals envelope opened by recipient and computes matching 
     x25519PublicKey: recipientAccount.x25519PublicKey,
   });
 
-  const ownerPublicKey = deriveBrowserX25519PublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 7));
-
   const transferResult = buildSealedBrowserTransferWitness({
     buildWitness: buildLiveTransferWitness,
     witnessInput: {
@@ -437,7 +427,6 @@ test("browser transfer seals envelope opened by recipient and computes matching 
     note: depositWitness.witness.note,
     sendAmount: 400_000,
     recipientAddress: recipientHazeAddress,
-    ownerPublicKey,
     chainId: 43113,
     pool: POOL,
     poolVersion: POOL_VERSION,
@@ -445,32 +434,26 @@ test("browser transfer seals envelope opened by recipient and computes matching 
     auditPublicKey: AUDIT_PK,
     auditKeyVersion: 1n,
     caseTag: new TextEncoder().encode("D7-TRANSFER"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
 
   assert.equal(transferResult.witness.circom.action, "2");
   assert.notEqual(transferResult.witness.circom.outputCommitment0, `0x${"00".repeat(32)}`);
   assert.notEqual(transferResult.witness.circom.outputCommitment1, `0x${"00".repeat(32)}`);
-  assert.equal(transferResult.witness.note.x25519.toLowerCase(), toHex(ownerPublicKey).toLowerCase());
+  assert.equal(transferResult.witness.note.x25519.toLowerCase(), OWNER.x25519PublicKey.toLowerCase());
 
-  const parsedEnvelope = parseEnvelope(parseHex(transferResult.recipientEnvelope0.bytes));
-  const aad = recipientAad({
+  const plaintext = openRecipientNote({
     chainId: 43113,
     pool: POOL,
     poolVersion: POOL_VERSION,
     applicationId: APP,
     outputIndex: 0,
-    outputCommitment: transferResult.witness.circom.outputCommitment0,
-    envelopeVersion: 1,
+    commitment: transferResult.witness.circom.outputCommitment0,
+    ikm: recipientAccount.x25519Secret,
+    envelope: transferResult.recipientEnvelope0.bytes,
   });
-  const opened = openRecipientNote({
-    recipientIkm: recipientAccount.x25519Secret,
-    encapsulatedKey: parsedEnvelope.encapsulatedKey,
-    ciphertext: parsedEnvelope.ciphertext,
-    info: "haze/avalanche/v1/recipient-note",
-    aad,
-  });
-  const plaintext = parseRecipientPlaintext(opened);
+  assert.ok(plaintext);
   assert.equal(plaintext.value, 400_000n);
   assert.ok(plaintext.spendingSecret);
   assert.equal(notePublicKey(plaintext.spendingSecret), plaintext.notePublicKey);
@@ -696,6 +679,7 @@ test("sealed non-1:1 swap flows through proof, planner, and router calldata", ()
     chainId: 43113, pool, poolVersion, applicationId,
     auditPublicKey: Uint8Array.from("2a082bd0a097bda77158deadbecf043d15e5d09845bf8cfcd2d294d0b0a4ed04".match(/../g), (byte) => Number.parseInt(byte, 16)),
     auditKeyVersion: 1n, caseTag: new TextEncoder().encode("SWAP"),
+    owner: OWNER,
     browserCrypto: { getRandomValues(bytes) { bytes.fill(++random); return bytes; } },
   });
   const proof = deriveDevelopmentSpendProof(sealed.witness.circom);
@@ -746,4 +730,57 @@ test("encodeEmergencyExitRequest and encodeEmergencyExitExecute encode emergency
   assert.ok(exec.data.startsWith("0x"));
 
   assert.throws(() => encodeEmergencyExitExecute("", {}), /ENCODING_INVALID/);
+});
+
+test("browser transfer seals recipient and change envelopes under distinct ephemeral keys", () => {
+  const pool = "0x3333333333333333333333333333333333333333";
+  const user = "0xeD37fd0d6f0f69236e7472b36796e133d20ecc32";
+  const applicationId = `0x${(0xa11n).toString(16).padStart(64, "0")}`;
+  const poolVersion = `0x${(0xb001n).toString(16).padStart(64, "0")}`;
+  const ownerIkm = new Uint8Array(32).fill(3);
+  const owner = { spendingSecret: `0x${"00".repeat(31)}0b`, x25519PublicKey: deriveEnvelopePublicKey(ownerIkm) };
+  const facts = { chainId: 43113, pool, poolVersion, applicationId, auditPublicKey: new Uint8Array(32).fill(9), auditKeyVersion: 1n, owner };
+  const deposit = buildSealedBrowserWitness({
+    ...facts,
+    buildWitness: buildLiveDepositWitness,
+    witnessInput: { pool, user, applicationId, poolVersion, publicAmount: 1_000_000 },
+    caseTag: new TextEncoder().encode("DEPOSIT"),
+  });
+  const recipientIkm = new Uint8Array(32).fill(7);
+  const sealed = buildSealedBrowserTransferWitness({
+    ...facts,
+    buildWitness: buildLiveTransferWitness,
+    witnessInput: { user },
+    note: deposit.witness.note,
+    sendAmount: 400_000,
+    recipientAddress: {
+      chainId: 43113,
+      applicationId,
+      poolVersion,
+      notePublicKey: `0x${"05".repeat(32)}`,
+      x25519PublicKey: deriveEnvelopePublicKey(recipientIkm),
+    },
+    caseTag: new TextEncoder().encode("SEND"),
+  });
+  const first = decodeEnvelope(sealed.recipientEnvelope0.bytes);
+  const second = decodeEnvelope(sealed.recipientEnvelope1.bytes);
+  assert.notEqual(first.encapsulatedKey, second.encapsulatedKey);
+  const recipientFacts = { chainId: 43113, pool, poolVersion, applicationId };
+  const received = openRecipientNote({
+    ...recipientFacts,
+    outputIndex: 0,
+    commitment: sealed.witness.circom.outputCommitment0,
+    ikm: recipientIkm,
+    envelope: first,
+  });
+  assert.equal(received?.value, 400_000n);
+  const change = openRecipientNote({
+    ...recipientFacts,
+    outputIndex: 1,
+    commitment: sealed.witness.circom.outputCommitment1,
+    ikm: ownerIkm,
+    envelope: second,
+  });
+  assert.equal(change?.value, 600_000n);
+  assert.equal(change?.spendingSecret, owner.spendingSecret);
 });

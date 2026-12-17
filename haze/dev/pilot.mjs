@@ -35,6 +35,7 @@ const EVIDENCE = [
   "tests/compliance-portal-governance.test.mjs",
   "tests/frontend-ux.test.mjs",
   "tests/vault.test.mjs",
+  "tests/note-store.test.mjs",
   "tests/privacy-pool-dex.test.mjs",
   "dev/e2e.mjs",
   "dev/runbooks/dashboards-alerts.md",
@@ -77,7 +78,7 @@ function inspectEvidence() {
     requireExists(relative);
   }
   requireContains("tests/frontend-ux.test.mjs", ["lintPrivacyCopy", "WCAG 2.1 AA"], "accessibility");
-  requireContains("tests/vault.test.mjs", ["wiping the store and replaying"], "recovery");
+  requireContains("tests/note-store.test.mjs", ["a rescan from the deploy block recovers"], "recovery");
   requireContains("dev/e2e.mjs", ["createAdminWorkspace", "createAuditWorkspace", APP_A], "integration");
 }
 

@@ -34,13 +34,39 @@ import { FUJI_V2 } from "../../../../sdk/typescript/src/fuji-v2-defaults.ts";
 import {
   createBrowserOperationVault,
   createIndexedDbOperationStore,
+  deriveBrowserVaultKey,
+  type BrowserOperationVault,
 } from "../../../../sdk/typescript/src/browser-operation-vault.ts";
+import type { FujiLog } from "../../../../sdk/typescript/src/fuji-reconciliation.ts";
+import { createNoteStore, snapshotLogSource, type NoteStore } from "../../../../sdk/typescript/src/note-store.ts";
 
 const CHAIN_ID = 43113;
 const CHAIN_HEX = "0xa869";
 const APPLICATION_ID = `0x${"00".repeat(30)}0a11`;
 const POOL_B002: string = process.env.NEXT_PUBLIC_HAZE_POOL || FUJI_V2.pool;
 const POOL_VERSION_B002 = `0x${"00".repeat(30)}b001`;
+// Scan checkpoints from before the Note store. They held guessed leaf indexes, so they are dropped.
+const LEGACY_SCAN_DATABASE = "haze-fuji-scan-v1";
+// Operations in these states were never broadcast and no page is still working on them.
+const ABANDONED_STATES = new Set(["proving", "ready_to_submit", "failed"]);
+
+function deleteLegacyScanDatabase(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === "undefined") return resolve();
+    const request = indexedDB.deleteDatabase(LEGACY_SCAN_DATABASE);
+    request.onsuccess = () => resolve();
+    request.onerror = () => resolve();
+    request.onblocked = () => resolve();
+  });
+}
+
+// Wallet RPCs cap eth_getLogs at 100 blocks, so scans read the pool history from the app's logs route.
+async function readPoolLogs(): Promise<FujiLog[]> {
+  const res = await fetch(`/api/v1/pool/logs?address=${encodeURIComponent(POOL_B002)}`, { cache: "no-store" });
+  const body = (await res.json().catch(() => ({}))) as { logs?: FujiLog[]; error?: string };
+  if (!res.ok || !Array.isArray(body.logs)) throw new Error(body.error || "LOGS_UNAVAILABLE");
+  return body.logs;
+}
 
 type Ethereum = { request(input: { method: string; params?: unknown[] }): Promise<unknown> };
 
@@ -51,8 +77,13 @@ export type WalletSessionState = {
   error: string;
   vaultReady: boolean;
   vaultGeneration: number;
-  vaultRef: MutableRefObject<Awaited<ReturnType<typeof createBrowserOperationVault>> | undefined>;
+  vaultRef: MutableRefObject<BrowserOperationVault | undefined>;
   accountRef: MutableRefObject<BrowserShieldedAccount | undefined>;
+  noteStoreRef: MutableRefObject<NoteStore | undefined>;
+  /** Spendable private balance in USDC base units, as of the last scan or reservation change. */
+  shieldedBalance: bigint;
+  /** Scan for new notes, then refresh `shieldedBalance`. Rejects if the scan fails. */
+  syncNotes(): Promise<void>;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
 };
@@ -95,7 +126,10 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
   const { vaultReady, vaultGeneration } = vaultHydration;
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
   const account = useRef<BrowserShieldedAccount | undefined>(undefined);
-  const vault = useRef<Awaited<ReturnType<typeof createBrowserOperationVault>> | undefined>(undefined);
+  const vault = useRef<BrowserOperationVault | undefined>(undefined);
+  const noteStore = useRef<NoteStore | undefined>(undefined);
+  const openedFor = useRef("");
+  const [shieldedBalance, setShieldedBalance] = useState(0n);
 
   useEffect(() => {
     const updateTarget = () => {
@@ -147,15 +181,49 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
     };
   }, [router]);
 
-  const openVault = useCallback(async (unlockSignature: string, wallet: string) => {
-    const active = await createBrowserOperationVault({
-      database: createIndexedDbOperationStore(),
-      signature: unlockSignature,
-      binding: { chainId: CHAIN_ID, applicationId: APPLICATION_ID, pool: POOL_B002, wallet },
-    });
-    vault.current = active;
-    return active;
+  const syncNotes = useCallback(async () => {
+    const store = noteStore.current;
+    if (!store) return;
+    try {
+      await store.sync();
+    } finally {
+      if (noteStore.current === store) setShieldedBalance(store.balance());
+    }
   }, []);
+
+  const openVault = useCallback(async (unlockSignature: string, wallet: string, selected: BrowserShieldedAccount) => {
+    // Reopening mid-operation would release its reservation.
+    if (vault.current && noteStore.current && openedFor.current === wallet.toLowerCase()) return vault.current;
+    const database = createIndexedDbOperationStore();
+    const binding = { chainId: CHAIN_ID, applicationId: APPLICATION_ID, pool: POOL_B002, wallet };
+    const active = await createBrowserOperationVault({ database, signature: unlockSignature, binding });
+    const store = await createNoteStore({
+      facts: {
+        chainId: CHAIN_ID,
+        pool: POOL_B002,
+        poolVersion: POOL_VERSION_B002,
+        applicationId: APPLICATION_ID,
+        deployBlock: FUJI_V2.deploymentBlock,
+      },
+      account: wallet,
+      source: snapshotLogSource(readPoolLogs),
+      storage: database,
+      key: await deriveBrowserVaultKey(unlockSignature, binding),
+      ikm: selected.x25519Secret,
+    });
+    await deleteLegacyScanDatabase();
+    // Broadcast operations keep their reservation until a scan sees the note spent.
+    for (const id of store.reservedOperations()) {
+      const operation = await active.get(id);
+      if (!operation || ABANDONED_STATES.has(operation.state)) await store.release(id);
+    }
+    vault.current = active;
+    noteStore.current = store;
+    openedFor.current = wallet.toLowerCase();
+    setShieldedBalance(store.balance());
+    syncNotes().catch((error: unknown) => console.error("[WALLET] Note scan failed:", error));
+    return active;
+  }, [syncNotes]);
 
   const persistSession = useCallback(
     (wallet: string, keyDerivationSignature: string, vaultUnlockSignature: string) => {
@@ -180,7 +248,7 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
         const selected = accountFromSignature(persisted!.keyDerivationSignature, resume.address);
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
-        await openVault(persisted!.vaultUnlockSignature, resume.address);
+        await openVault(persisted!.vaultUnlockSignature, resume.address, selected);
         if (cancelled) return;
         setVaultHydration((previous) => markVaultOpened(previous));
         setAddress(resume.address);
@@ -209,7 +277,7 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
       const persisted = loadPersistedWalletSession(window.sessionStorage);
       if (shouldReusePersistedSignatures({ accounts, persisted }) && persisted) {
         const selected = accountFromSignature(persisted.keyDerivationSignature, wallet);
-        await openVault(persisted.vaultUnlockSignature, wallet);
+        await openVault(persisted.vaultUnlockSignature, wallet, selected);
         account.current = selected;
         setMyHazeAddress(deriveHazeAddress(selected));
         setVaultHydration((previous) => markVaultOpened(previous));
@@ -255,7 +323,7 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
         method: "personal_sign",
         params: [`Unlock Haze Fuji recovery vault\n${APPLICATION_ID}\n${POOL_B002}`, wallet],
       })) as string;
-      await openVault(unlockSig, wallet);
+      await openVault(unlockSig, wallet, selected);
       account.current = selected;
       setMyHazeAddress(deriveHazeAddress(selected));
       persistSession(wallet, keySig, unlockSig);
@@ -273,7 +341,10 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
   const disconnect = useCallback(async () => {
     clearPersistedWalletSession(window.sessionStorage);
     vault.current = undefined;
+    noteStore.current = undefined;
+    openedFor.current = "";
     account.current = undefined;
+    setShieldedBalance(0n);
     setVaultHydration(markVaultClosed());
     setAddress("");
     setMyHazeAddress("");
@@ -293,10 +364,13 @@ export function WalletSessionProvider({ children }: { children: ReactNode }) {
       vaultGeneration,
       vaultRef: vault,
       accountRef: account,
+      noteStoreRef: noteStore,
+      shieldedBalance,
+      syncNotes,
       connect,
       disconnect,
     }),
-    [address, myHazeAddress, status, error, vaultReady, vaultGeneration, connect, disconnect],
+    [address, myHazeAddress, status, error, vaultReady, vaultGeneration, shieldedBalance, syncNotes, connect, disconnect],
   );
 
   const sessionControl = (

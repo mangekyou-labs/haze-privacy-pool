@@ -59,6 +59,12 @@ export function classifyBrowserError(
   if (code === "DEPOSIT_NOTE_REQUIRED") {
     return { category: "validation", message: "Shield USDC first" };
   }
+  if (code === "INSUFFICIENT_BALANCE" || code === "NO_NOTE_TO_MIGRATE") {
+    return { category: "validation", message: "Not enough private balance. Shield USDC first" };
+  }
+  if (code === "NOTE_SPLIT_UNSUPPORTED") {
+    return { category: "validation", message: "This amount needs more than one note. Enter an amount up to your largest note" };
+  }
   if (code === "AUDIT_PUBLIC_KEY_MISSING") {
     return { category: "validation", message: "Audit public key missing or invalid" };
   }

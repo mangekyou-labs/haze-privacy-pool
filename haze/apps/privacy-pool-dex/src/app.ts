@@ -12,12 +12,12 @@ import type { Session } from "../../_shared/ux.ts";
 import { encodeHazeAddress } from "../../../sdk/typescript/src/address.ts";
 import { SdkError } from "../../../sdk/typescript/src/errors.ts";
 import type { HazeSwapQuote, QuoteAdapter } from "../../../sdk/typescript/src/quote.ts";
-import {
-  createLocalVault,
-  createMemoryStore,
-  deriveVaultAccount,
-} from "../../../sdk/typescript/src/vault.ts";
-import type { NoteEvent, VaultAccount, VaultNote } from "../../../sdk/typescript/src/vault.ts";
+import { createMemoryIndexedDb } from "../../../sdk/typescript/src/browser-operation-vault.ts";
+import { parseHex } from "../../../sdk/typescript/src/field.ts";
+import { createNoteStore, memoryLogSource } from "../../../sdk/typescript/src/note-store.ts";
+import type { NoteStore, PoolLogSource } from "../../../sdk/typescript/src/note-store.ts";
+import { deriveVaultAccount } from "../../../sdk/typescript/src/vault.ts";
+import type { VaultAccount } from "../../../sdk/typescript/src/vault.ts";
 import { createWorkflowClient } from "../../../sdk/typescript/src/workflow.ts";
 import type {
   WorkflowInput,
@@ -103,7 +103,9 @@ export type DexAppConfig = {
   };
   clock: () => number;
   prover?: { cancel(): void; proveDevelopment(value: number): Promise<unknown> };
-  noteEvents?: NoteEvent[];
+  /** Where `recover` scans for the account's notes, from `deployBlock` on. */
+  noteSource?: PoolLogSource;
+  deployBlock?: number;
 };
 
 const TITLES: Record<string, string> = {
@@ -169,16 +171,6 @@ function warningsFor(kind: WorkflowKind, acknowledged: boolean): DexWarning[] {
   });
 }
 
-function noteFromVault(note: VaultNote): DexNote {
-  return {
-    value: note.value,
-    visibility: "private",
-    commitment: note.commitment,
-    txHash: note.txHash,
-    finalized: note.finalized,
-  };
-}
-
 export function renderDexHtml(screen: DexScreen): string {
   const tokens = designSystem.tokens;
   const button = primitive("button");
@@ -235,12 +227,12 @@ export function renderDexHtml(screen: DexScreen): string {
 }
 
 export function createDexApp(config: DexAppConfig) {
-  const store = createMemoryStore();
+  const storage = createMemoryIndexedDb();
   let walletStatus: WalletStatus = "disconnected";
   let session: Session = { role: null };
   let path = "/shield";
   let account: VaultAccount | undefined;
-  let vault: ReturnType<typeof createLocalVault> | undefined;
+  let noteStore: NoteStore | undefined;
   let workflow: ReturnType<typeof createWorkflowClient> | undefined;
   let acknowledged: WorkflowKind | undefined;
   let localPhase: WorkflowPhase | undefined;
@@ -258,18 +250,13 @@ export function createDexApp(config: DexAppConfig) {
   }
 
   function notes(): DexNote[] {
-    const recovered = vault?.listNotes().map(noteFromVault) ?? [];
+    const balance = noteStore?.balance() ?? 0n;
+    const recovered: DexNote[] = balance > 0n ? [{ value: balance, visibility: "private", finalized: true }] : [];
     return [...recovered, ...localNotes];
   }
 
   function history(): DexHistoryItem[] {
-    const recovered =
-      vault?.listNotes().map((note) => ({
-        kind: "note",
-        txHash: note.txHash,
-        phase: "finalized" as const,
-      })) ?? [];
-    return [...recovered, ...localHistory];
+    return [...localHistory];
   }
 
   function screen(): DexScreen {
@@ -306,7 +293,6 @@ export function createDexApp(config: DexAppConfig) {
       finality: config.finality,
       clock: config.clock,
       prover: config.prover,
-      vault,
     });
   }
 
@@ -375,15 +361,19 @@ export function createDexApp(config: DexAppConfig) {
           wallet: connected.address,
           signingKey: connected.signingKey ?? `0x${"00".repeat(32)}`,
         });
-        vault = createLocalVault({
-          store,
-          account,
-          binding: {
+        noteStore = await createNoteStore({
+          facts: {
             chainId: config.chainId,
             pool: config.pool,
             applicationId: config.applicationId,
             poolVersion: config.poolVersion,
+            deployBlock: config.deployBlock ?? 0,
           },
+          account: connected.address,
+          source: config.noteSource ?? memoryLogSource(),
+          storage,
+          key: parseHex(account.localVaultKey),
+          ikm: account.x25519Secret,
         });
         bindWorkflow(connected.address);
         session = { role: "pool-user", applicationId: config.applicationId };
@@ -401,7 +391,7 @@ export function createDexApp(config: DexAppConfig) {
       walletStatus = "disconnected";
       session = { role: null };
       workflow = undefined;
-      vault = undefined;
+      noteStore = undefined;
       account = undefined;
       acknowledged = undefined;
       localPhase = undefined;
@@ -460,14 +450,14 @@ export function createDexApp(config: DexAppConfig) {
       localPhase = "cancelled";
     },
     async recover() {
-      if (!vault) {
+      if (!noteStore) {
         throw new SdkError("RECOVERY_UNSUPPORTED");
       }
-      await vault.recover(config.noteEvents ?? []);
+      await noteStore.sync();
     },
     async wipe() {
-      if (vault) {
-        await vault.clearLocalState();
+      if (noteStore) {
+        await noteStore.wipe();
       }
       localNotes.length = 0;
       localHistory.length = 0;
